@@ -3140,6 +3140,95 @@ impl AppSyncRepository {
         self.apply_remote_events_batch(events, true).await
     }
 
+    /// The LAN hub forwards one peer's page to its other peers. Remote apply
+    /// never echoes to the outbox (the cloud relay fans out instead), so
+    /// without this queued copy a hub could not pass one device's edits to
+    /// another. Each forwarded event becomes a fresh unsent outbox row with a
+    /// new event id. Rows carry the originating peer's device id so
+    /// `list_lan_pending_outbox` never echoes a peer's own events back to it.
+    /// Entity metadata is left to the applied page, which already recorded it.
+    pub async fn enqueue_lan_forward_events(
+        &self,
+        events: Vec<RemoteReplayEvent>,
+        source_device_id: String,
+    ) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .exec(move |conn| {
+                let payload_key_version = resolve_payload_key_version(conn, 0)?;
+                let now = Utc::now().to_rfc3339();
+                for (entity, entity_id, op, _, client_timestamp, _, payload) in &events {
+                    let row = SyncOutboxEventDB {
+                        event_id: Uuid::now_v7().to_string(),
+                        entity: enum_to_db(entity)?,
+                        entity_id: entity_id.clone(),
+                        op: enum_to_db(op)?,
+                        client_timestamp: client_timestamp.clone(),
+                        payload: serde_json::to_string(payload)?,
+                        payload_key_version,
+                        sent: 0,
+                        status: enum_to_db(&SyncOutboxStatus::Pending)?,
+                        retry_count: 0,
+                        next_retry_at: None,
+                        last_error: None,
+                        last_error_code: None,
+                        device_id: Some(source_device_id.clone()),
+                        created_at: now.clone(),
+                    };
+                    diesel::insert_into(sync_outbox::table)
+                        .values(&row)
+                        .execute(conn)
+                        .map_err(StorageError::from)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// The LAN hub serves each peer every pending row the peer did not
+    /// originate. Forwarded rows carry the originating peer's device id, so
+    /// neither the sender's reply nor any later page echoes a peer's own
+    /// events back to it.
+    pub fn list_lan_pending_outbox(
+        &self,
+        exclude_device_id: Option<&str>,
+        limit_value: i64,
+    ) -> Result<Vec<SyncOutboxEvent>> {
+        let mut conn = get_connection(&self.pool)?;
+        let now = Utc::now().to_rfc3339();
+        let pending_status = enum_to_db(&SyncOutboxStatus::Pending)?;
+        let query = sync_outbox::table
+            .filter(
+                sync_outbox::status
+                    .eq(pending_status)
+                    .and(sync_outbox::sent.eq(0)),
+            )
+            .filter(
+                sync_outbox::next_retry_at
+                    .is_null()
+                    .or(sync_outbox::next_retry_at.le(now)),
+            );
+        let rows = match exclude_device_id {
+            Some(exclude) => query
+                .filter(
+                    sync_outbox::device_id
+                        .is_null()
+                        .or(sync_outbox::device_id.ne(exclude)),
+                )
+                .order(sync_outbox::created_at.asc())
+                .limit(limit_value)
+                .load::<SyncOutboxEventDB>(&mut conn),
+            None => query
+                .order(sync_outbox::created_at.asc())
+                .limit(limit_value)
+                .load::<SyncOutboxEventDB>(&mut conn),
+        }
+        .map_err(StorageError::from)?;
+        rows.into_iter().map(to_outbox_event).collect()
+    }
+
     async fn apply_remote_events_batch(
         &self,
         events: Vec<RemoteReplayEvent>,

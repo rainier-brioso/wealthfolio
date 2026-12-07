@@ -9,3 +9,6 @@ export const tickLanSync = (): Promise<void> => Promise.reject(unsupported());
 export const updateLanSyncAddress = (_address: string): Promise<void> =>
   Promise.reject(unsupported());
 export const disconnectLanSync = (): Promise<void> => Promise.reject(unsupported());
+export const inviteLanSyncPeer = (): Promise<string> => Promise.reject(unsupported());
+export const revokeLanSyncPeer = (_deviceId: string): Promise<void> =>
+  Promise.reject(unsupported());

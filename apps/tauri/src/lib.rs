@@ -640,6 +640,8 @@ pub fn run() {
             commands::lan_sync::lan_sync_tick,
             commands::lan_sync::lan_sync_update_address,
             commands::lan_sync::lan_sync_disconnect,
+            commands::lan_sync::lan_sync_invite,
+            commands::lan_sync::lan_sync_revoke_peer,
             #[cfg(feature = "device-sync")]
             commands::device_sync::get_device,
             #[cfg(feature = "device-sync")]

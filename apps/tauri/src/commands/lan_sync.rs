@@ -1,5 +1,7 @@
-//! Native Wi-Fi transport. Desktop hosts; one paired native client exchanges
-//! durable outbox pages using the existing database replay rules.
+//! Native Wi-Fi transport. A desktop hub serves up to `MAX_PEERS` paired
+//! native clients, each with its own key. Clients exchange durable outbox
+//! pages using the existing database replay rules; the hub forwards a peer's
+//! page to the hub's other peers.
 #[cfg(desktop)]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
@@ -20,12 +22,28 @@ use crate::{context::ServiceContext, profiles::ProfileAccess};
 
 const DEFAULT_PORT: u16 = 18457;
 const BOOTSTRAP_ACK_SETTING: &str = "lan_sync.pending_bootstrap_ack";
+/// A desktop hub shares its portfolio with at most this many paired devices.
+const MAX_PEERS: usize = 3;
+
+/// One paired client. Each peer carries its own key, so revoking or losing
+/// one device never affects the others.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Peer {
+    device_id: Option<String>,
+    key: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
     invitation: Invitation,
     device_id: String,
+    #[serde(default)]
+    peers: Vec<Peer>,
+    /// Single-peer field from the first Wi-Fi sync build. Migrated into
+    /// `peers` on load for hosts, then left empty.
+    #[serde(default)]
     peer_id: Option<String>,
     host: bool,
 }
@@ -68,6 +86,13 @@ impl LanRuntime {
     }
 }
 
+/// A device that completed its bootstrap on the hub.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPeerStatus {
+    device_id: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanStatus {
@@ -78,6 +103,8 @@ pub struct LanStatus {
     ready: bool,
     last_sync_at: Option<String>,
     error: Option<String>,
+    /// Devices paired with this hub; empty for clients.
+    peers: Vec<LanPeerStatus>,
 }
 
 fn load(context: &ServiceContext) -> Result<Option<Config>, String> {
@@ -92,6 +119,16 @@ fn load(context: &ServiceContext) -> Result<Option<Config>, String> {
             // survive app updates; every request verifies the actual peer build.
             config.invitation.app_version = env!("CARGO_PKG_VERSION").into();
             config.invitation.schema_version = SNAPSHOT_SCHEMA_VERSION;
+            if config.host && config.peers.is_empty() {
+                if let Some(device_id) = config.peer_id.take() {
+                    // The first build authenticated its single peer with the
+                    // invitation key.
+                    config.peers.push(Peer {
+                        device_id: Some(device_id),
+                        key: config.invitation.key.clone(),
+                    });
+                }
+            }
             Ok(config)
         })
         .transpose()
@@ -103,6 +140,35 @@ fn save(context: &ServiceContext, config: &Config) -> Result<(), String> {
         .secret_store
         .set_secret(LAN_SYNC_CONFIG_KEY, &value)
         .map_err(|_| "Could not save LAN pairing".into())
+}
+
+/// Returns an invitation for the newest not-yet-claimed peer, creating one
+/// while the hub has room. Each invitation carries that peer's own key. The
+/// caller persists `config` afterwards.
+fn current_invitation(config: &mut Config) -> Result<String, String> {
+    if let Some(peer) = config
+        .peers
+        .iter()
+        .rev()
+        .find(|peer| peer.device_id.is_none())
+    {
+        let mut invitation = config.invitation.clone();
+        invitation.key = peer.key.clone();
+        return invitation.encode();
+    }
+    if config.peers.len() >= MAX_PEERS {
+        return Err(format!(
+            "At most {MAX_PEERS} devices can pair with this desktop"
+        ));
+    }
+    let key = crypto::generate_root_key();
+    config.peers.push(Peer {
+        device_id: None,
+        key: key.clone(),
+    });
+    let mut invitation = config.invitation.clone();
+    invitation.key = key;
+    invitation.encode()
 }
 
 fn local_only(context: &ServiceContext) -> Result<(), String> {
@@ -126,10 +192,17 @@ fn changed(context: &ServiceContext) {
         .emit(DomainEvent::device_sync_pull_complete());
 }
 
-async fn pending(context: &ServiceContext) -> Result<Vec<Event>, String> {
+/// Pending outbox rows as wire events. `exclude_device_id` drops rows the
+/// given device originated (LAN forwards), so a hub never echoes a peer's own
+/// events back to it. Clients pass `None`.
+async fn pending(
+    context: &ServiceContext,
+    exclude_device_id: Option<&str>,
+) -> Result<Vec<Event>, String> {
     let repository = context.app_sync_repository();
+    let exclude = exclude_device_id.map(str::to_string);
     let rows = tokio::task::spawn_blocking(move || {
-        repository.list_pending_outbox(lan::MAX_PAGE_EVENTS as i64)
+        repository.list_lan_pending_outbox(exclude.as_deref(), lan::MAX_PAGE_EVENTS as i64)
     })
     .await
     .map_err(|_| "Could not read pending changes")?
@@ -252,7 +325,17 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
     if !config.host {
         return Err("This device is not a Wi-Fi host".into());
     }
-    let request: lan::Request = lan::open(body, &config.invitation.key)?;
+    // Each peer has its own key, so the sealed body is authenticated by
+    // trying the peer keys; authentication stays inside the ciphertext.
+    let mut matched: Option<(lan::Request, usize)> = None;
+    for (index, peer) in config.peers.iter().enumerate() {
+        if let Ok(request) = lan::open::<lan::Request>(body, &peer.key) {
+            matched = Some((request, index));
+            break;
+        }
+    }
+    let (request, peer_index) = matched.ok_or("Invalid pairing")?;
+    let peer_key = config.peers[peer_index].key.clone();
     if request.app_version != env!("CARGO_PKG_VERSION")
         || request.schema_version != SNAPSHOT_SCHEMA_VERSION
     {
@@ -263,15 +346,24 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
     if request.pairing_id != config.invitation.pairing_id || request.device_id == config.device_id {
         return Err("Invalid pairing".into());
     }
-    if let Some(peer) = &config.peer_id {
-        if peer != &request.device_id {
-            return Err("A mobile device is already paired".into());
+    let mut claimed = false;
+    {
+        let peer = &mut config.peers[peer_index];
+        match &peer.device_id {
+            Some(device_id) if *device_id != request.device_id => {
+                return Err("Invalid pairing".into());
+            }
+            Some(_) => {}
+            None => {
+                if !matches!(request.action, Action::Bootstrap) {
+                    return Err("Bootstrap required".into());
+                }
+                peer.device_id = Some(request.device_id.clone());
+                claimed = true;
+            }
         }
-    } else {
-        if !matches!(request.action, Action::Bootstrap) {
-            return Err("Bootstrap required".into());
-        }
-        config.peer_id = Some(request.device_id.clone());
+    }
+    if claimed {
         save(context, &config)?;
     }
     let reply = match request.action {
@@ -281,8 +373,7 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
                 .export_snapshot_with_outbox(Vec::new())
                 .await
                 .map_err(|_| "Could not prepare initial portfolio")?;
-            let blob =
-                wealthfolio_device_sync::snapshot::encode(&image, &config.invitation.key, 1)?;
+            let blob = wealthfolio_device_sync::snapshot::encode(&image, &peer_key, 1)?;
             Reply::Snapshot {
                 blob: BASE64.encode(blob),
                 event_ids,
@@ -290,12 +381,43 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
         }
         Action::Exchange { events } => {
             let accepted = events.iter().map(|e| e.event_id.clone()).collect();
+            let mut forward = Vec::with_capacity(events.len());
+            for event in &events {
+                event.validate()?;
+                forward.push((
+                    event.entity,
+                    event.entity_id.clone(),
+                    event.op,
+                    event.event_id.clone(),
+                    event.client_timestamp.clone(),
+                    0,
+                    event.payload.clone(),
+                ));
+            }
             if apply(context, events).await? > 0 {
                 changed(context);
             }
+            // Fan the page out only when another claimed peer exists to
+            // receive it; a later peer bootstraps from a snapshot that
+            // already contains these changes. The echoed rows keep the
+            // sender's timestamps and payloads and carry the sender's device
+            // id, so no page ever sends a peer its own events back; receiving
+            // peers replay them under the same last-writer-wins rules.
+            let has_other_peers = config.peers.iter().any(|peer| {
+                peer.device_id
+                    .as_deref()
+                    .is_some_and(|id| id != request.device_id)
+            });
+            if !forward.is_empty() && has_other_peers {
+                context
+                    .app_sync_repository()
+                    .enqueue_lan_forward_events(forward, request.device_id.clone())
+                    .await
+                    .map_err(|_| "Could not queue changes for the other devices")?;
+            }
             Reply::Events {
                 accepted,
-                events: pending(context).await?,
+                events: pending(context, Some(&request.device_id)).await?,
             }
         }
         Action::Acknowledge { event_ids } => {
@@ -313,7 +435,7 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
             device_id: config.device_id,
             reply,
         },
-        &config.invitation.key,
+        &peer_key,
     )
 }
 
@@ -414,7 +536,7 @@ async fn cycle(context: &Arc<ServiceContext>, config: &Config) -> Result<(), Str
     // next foreground tick; failed pages remain in the transactional outbox.
     for _ in 0..20 {
         local_only(context)?;
-        let outgoing = pending(context).await?;
+        let outgoing = pending(context, None).await?;
         let expected: Vec<_> = outgoing
             .iter()
             .map(|event| event.event_id.clone())
@@ -490,10 +612,23 @@ pub async fn lan_sync_status(state: ProfileAccess) -> Result<LanStatus, String> 
         address: config.as_ref().map(|c| c.invitation.address.to_string()),
         paired: config
             .as_ref()
-            .is_some_and(|c| !c.host || c.peer_id.is_some()),
+            .is_some_and(|c| !c.host || c.peers.iter().any(|peer| peer.device_id.is_some())),
         ready,
         last_sync_at,
         error,
+        peers: config
+            .as_ref()
+            .map(|c| {
+                c.peers
+                    .iter()
+                    .filter_map(|peer| {
+                        peer.device_id.as_ref().map(|device_id| LanPeerStatus {
+                            device_id: device_id.clone(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -529,6 +664,7 @@ pub async fn lan_sync_host(
                 app_version: env!("CARGO_PKG_VERSION").into(),
             },
             device_id: String::new(),
+            peers: Vec::new(),
             peer_id: None,
             host: true,
         }
@@ -543,9 +679,50 @@ pub async fn lan_sync_host(
         config.invitation.address = parsed;
     }
     config.invitation.validate()?;
+    let invitation = current_invitation(&mut config)?;
     save(&context, &config)?;
     ensure_listener(&context, &config).await?;
-    config.invitation.encode()
+    Ok(invitation)
+}
+
+/// Shows an invitation for one more device. A not-yet-claimed invitation is
+/// replaced, matching the single-invitation screen; claimed devices stay.
+#[tauri::command]
+pub async fn lan_sync_invite(state: ProfileAccess) -> Result<String, String> {
+    if cfg!(mobile) {
+        return Err("Host Wi-Fi sync from the desktop application".into());
+    }
+    let context = state.context()?;
+    let _connect = state.connect_guard()?;
+    let _guard = context.sync_lifecycle.lock().await;
+    local_only(&context)?;
+    let mut config = load(&context)?
+        .filter(|config| config.host)
+        .ok_or("Pair a desktop first")?;
+    config.peers.retain(|peer| peer.device_id.is_some());
+    let invitation = current_invitation(&mut config)?;
+    save(&context, &config)?;
+    Ok(invitation)
+}
+
+/// Revokes one paired device. The device keeps its data, but its next sync is
+/// rejected and it must re-join with a fresh invitation.
+#[tauri::command]
+pub async fn lan_sync_revoke_peer(device_id: String, state: ProfileAccess) -> Result<(), String> {
+    let context = state.context()?;
+    let _connect = state.connect_guard()?;
+    let _guard = context.sync_lifecycle.lock().await;
+    local_only(&context)?;
+    uuid::Uuid::parse_str(&device_id).map_err(|_| "Invalid device identifier")?;
+    let mut config = load(&context)?.ok_or("Pair a desktop first")?;
+    let before = config.peers.len();
+    config
+        .peers
+        .retain(|peer| peer.device_id.as_deref() != Some(device_id.as_str()));
+    if config.peers.len() == before {
+        return Err("This device is not paired over Wi-Fi".into());
+    }
+    save(&context, &config)
 }
 
 #[tauri::command]
@@ -573,6 +750,7 @@ pub async fn lan_sync_join(invitation: String, state: ProfileAccess) -> Result<(
         peer_id: Some(invitation.host_id.clone()),
         invitation,
         device_id: uuid::Uuid::new_v4().to_string(),
+        peers: Vec::new(),
         host: false,
     };
     save(&context, &config)?;
