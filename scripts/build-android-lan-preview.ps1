@@ -1,0 +1,151 @@
+# Build the Android LAN preview APK: package com.teymz.wealthfolio.lan,
+# arm64, debug. This is the package identity used by the ad-hoc preview
+# installs described in docs/build-and-install.md.
+#
+# The script encapsulates three Windows workarounds discovered while
+# building this package:
+#
+#   1. Tauri's Android packaging creates symbolic links for native
+#      libraries and fails on Windows without Developer Mode. The fallback
+#      lets the Rust compile finish, copies the .so into Gradle's jniLibs,
+#      and packages with Gradle directly, skipping the rustBuild task
+#      (which needs the Tauri CLI options server and pnpm on PATH).
+#   2. The Android project's Gradle wrapper rejects very new JDKs (Java 25
+#      in recent Android Studio JBRs fails with IllegalArgumentException).
+#      The script prefers a JDK 17-21 for the Gradle step.
+#   3. MIUI/HyperOS phones block adb sideloads with
+#      INSTALL_FAILED_USER_RESTRICTED until "Install via USB" is enabled in
+#      developer options (a device-side step, noted here for awareness).
+#
+# Usage:
+#   .\scripts\build-android-lan-preview.ps1 [-WhatIf] [-Publish]
+#
+#   -WhatIf  Print the plan and exit without building (also a syntax check).
+#   -Publish Copy the finished APK to target\lan-preview\Wealthfolio-LAN.apk.
+
+param(
+    [switch]$WhatIf,
+    [switch]$Publish
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location (Split-Path -Parent $PSScriptRoot) # run from the repository root
+
+$androidHome = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
+$env:ANDROID_HOME = $androidHome
+$env:NDK_HOME = Join-Path $androidHome "ndk\28.2.13676358"
+$env:PATH = "$androidHome\platform-tools;$env:PATH"
+
+# The vendored OpenSSL cross-build needs Perl and make. Reuse the ad-hoc
+# helpers under target\ when present; docs/android-testing.md describes the
+# setup for a fresh machine.
+$gitUsrBin = "C:\Program Files\Git\usr\bin"
+if (Test-Path $gitUsrBin) { $env:PATH = "$gitUsrBin;$env:PATH" }
+if (Test-Path "target\perl-support") { $env:PERL5LIB = Join-Path $PWD "target\perl-support" }
+if (Test-Path "target\perl-portable\perl\bin") {
+    $env:PATH = "target\perl-portable\perl\bin;$env:PATH"
+}
+
+function Get-JavaMajor([string]$javaHome) {
+    $java = Join-Path $javaHome "bin\java.exe"
+    if (-not (Test-Path $java)) { return $null }
+    # java -version writes to stderr; do not let the script-wide Stop
+    # preference turn that into a terminating error.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $first = & $java -version 2>&1 | Select-Object -First 1
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($first -match '"(\d+)') { return [int]$Matches[1] }
+    return $null
+}
+
+# Gradle JDK: an explicit JAVA_HOME within 17-21, then a Microsoft JDK 17/21
+# install, then the Android Studio JBR (often too new for the wrapper).
+$javaHome = $null
+if ($env:JAVA_HOME) {
+    $major = Get-JavaMajor $env:JAVA_HOME
+    if ($major -ge 17 -and $major -le 21) { $javaHome = $env:JAVA_HOME }
+}
+if (-not $javaHome) {
+    $candidate = Get-ChildItem "C:\Program Files\Microsoft" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "^jdk-(17|21)" } |
+        Sort-Object Name -Descending |
+        Select-Object -First 1
+    if ($candidate) { $javaHome = $candidate.FullName }
+}
+if (-not $javaHome) { $javaHome = "C:\Program Files\Android\Android Studio\jbr" }
+$env:JAVA_HOME = $javaHome
+$javaMajor = Get-JavaMajor $javaHome
+if ($null -eq $javaMajor -or $javaMajor -gt 21) {
+    Write-Warning "JAVA_HOME is Java $javaMajor ($javaHome); the Gradle wrapper may reject it. Prefer a JDK 17-21."
+}
+
+$soPath = "target\aarch64-linux-android\debug\libwealthfolio_app_lib.so"
+$jniLibsDir = "apps\tauri\gen\android\app\src\main\jniLibs\arm64-v8a"
+$apkPath = "apps\tauri\gen\android\app\build\outputs\apk\arm64\debug\app-arm64-debug.apk"
+
+if ($WhatIf) {
+    Write-Host "Plan (no changes made):"
+    Write-Host "  1. pnpm tauri android build --debug --apk --target aarch64"
+    Write-Host "     (expected to fail at APK packaging on Windows; the Rust .so is still produced)"
+    Write-Host "  2. Copy $soPath into $jniLibsDir"
+    Write-Host "  3. gradlew :app:assembleArm64Debug -x :app:rustBuildArm64Debug (JAVA_HOME=$env:JAVA_HOME)"
+    Write-Host "  4. Verify package ID and signing certificate with aapt and apksigner"
+    if ($Publish) { Write-Host "  5. Copy the APK to target\lan-preview\Wealthfolio-LAN.apk" }
+    exit 0
+}
+
+# Step 1: compile the Rust library. On Windows this can fail at Tauri's
+# symbolic-link packaging step; the compiled .so above remains usable.
+Write-Host "==> Step 1: Tauri Android build (Rust compile)"
+if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+    & pnpm tauri android build --debug --apk --target aarch64
+} else {
+    & corepack pnpm tauri android build --debug --apk --target aarch64
+}
+$tauriExit = $LASTEXITCODE
+if ($tauriExit -ne 0) {
+    if (-not (Test-Path $soPath)) {
+        throw "Tauri Android build failed and produced no Rust library at $soPath. See docs/android-testing.md for the Android build environment."
+    }
+    Write-Host "Tauri build exited with $tauriExit (expected on Windows: symbolic-link packaging). Continuing with the Gradle fallback."
+}
+
+# Step 2: copy the native library where Gradle picks it up.
+Write-Host "==> Step 2: copy native library into jniLibs"
+New-Item -ItemType Directory -Force -Path $jniLibsDir | Out-Null
+Copy-Item $soPath (Join-Path $jniLibsDir (Split-Path -Leaf $soPath)) -Force
+
+# Step 3: package with Gradle directly, skipping the Rust task (the library
+# is already compiled and copied).
+Write-Host "==> Step 3: Gradle packaging (JAVA_HOME=$env:JAVA_HOME)"
+Push-Location "apps\tauri\gen\android"
+try {
+    & .\gradlew.bat :app:assembleArm64Debug -x :app:rustBuildArm64Debug
+    $gradleExit = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+if ($gradleExit -ne 0) { throw "Gradle packaging failed with exit code $gradleExit." }
+if (-not (Test-Path $apkPath)) { throw "Gradle finished but the expected APK was not found at $apkPath." }
+
+# Step 4: verify the package identity and the signing certificate.
+Write-Host "==> Step 4: verify package identity and signing"
+$buildTools = Get-ChildItem "$androidHome\build-tools" -Directory |
+    Sort-Object Name -Descending | Select-Object -First 1
+& (Join-Path $buildTools.FullName "aapt.exe") dump badging $apkPath |
+    Select-String "package:|versionCode"
+& (Join-Path $buildTools.FullName "apksigner.bat") verify --print-certs $apkPath
+
+if ($Publish) {
+    Write-Host "==> Step 5: publish to target\lan-preview"
+    New-Item -ItemType Directory -Force -Path "target\lan-preview" | Out-Null
+    Copy-Item $apkPath "target\lan-preview\Wealthfolio-LAN.apk" -Force
+}
+
+Write-Host ""
+Write-Host "APK: $apkPath"
+Write-Host "Install with: adb install -r $apkPath"
