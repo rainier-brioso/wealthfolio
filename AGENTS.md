@@ -139,6 +139,9 @@ Run commands from the repository root unless noted. Use the Node version in
 | Focused Rust tests         | `cargo test --locked -p <crate> <test_filter>`                                 |
 | Rust runtime compilation   | `cargo check --locked -p wealthfolio-app -p wealthfolio-server`                |
 
+For packaged desktop and Android builds, and for installing an APK on a device
+over Wi-Fi, see [docs/build-and-install.md](docs/build-and-install.md).
+
 ## Validation by change
 
 Start with focused regression checks, then cover the affected consumers. After
