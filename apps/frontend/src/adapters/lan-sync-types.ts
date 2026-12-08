@@ -12,4 +12,6 @@ export interface LanSyncStatus {
   error: string | null;
   /** Devices paired with this hub; empty for clients. */
   peers: LanPeer[];
+  /** How many devices a hub can pair; gates the add-device flow. */
+  maxPeers: number;
 }

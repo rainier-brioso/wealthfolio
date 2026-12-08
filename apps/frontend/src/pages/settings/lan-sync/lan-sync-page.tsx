@@ -128,6 +128,7 @@ function LanSyncProfile({ profileId }: { profileId: string | undefined }) {
                           variant="outline"
                           size="sm"
                           disabled={busy}
+                          aria-label={`${t("sync:lan.revoke")} ${peer.deviceId}`}
                           onClick={() => void run(() => revokeLanSyncPeer(peer.deviceId))}
                         >
                           {t("sync:lan.revoke")}
@@ -153,7 +154,7 @@ function LanSyncProfile({ profileId }: { profileId: string | undefined }) {
                     disabled={busy || loading}
                     onClick={() =>
                       void run(async () => {
-                        setHostInvitation(await startLanSyncHost(address || undefined));
+                        setHostInvitation((await startLanSyncHost(address || undefined)) ?? "");
                       })
                     }
                   >
@@ -162,7 +163,7 @@ function LanSyncProfile({ profileId }: { profileId: string | undefined }) {
                   {status?.role === "host" && (
                     <Button
                       variant="outline"
-                      disabled={busy || loading}
+                      disabled={busy || loading || status.peers.length >= status.maxPeers}
                       onClick={() =>
                         void run(async () => {
                           setHostInvitation(await inviteLanSyncPeer());

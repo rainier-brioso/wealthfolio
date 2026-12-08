@@ -48,6 +48,7 @@ const unpaired: LanSyncStatus = {
   lastSyncAt: null,
   error: null,
   peers: [],
+  maxPeers: 3,
 };
 beforeEach(() => {
   vi.resetAllMocks();
@@ -151,7 +152,8 @@ it("lists paired devices on the hub, revokes one, and invites another", async ()
   mocks.invite.mockResolvedValue(invitation);
   const { client } = mount();
   expect(await screen.findByText("paired-phone-id")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "sync:lan.revoke" }));
+  // The accessible name carries the device id so peers are distinguishable.
+  fireEvent.click(screen.getByRole("button", { name: "sync:lan.revoke paired-phone-id" }));
   await waitFor(() => expect(mocks.revoke).toHaveBeenCalledWith("paired-phone-id"));
   await waitFor(() => expect(screen.queryByText("paired-phone-id")).not.toBeInTheDocument());
   fireEvent.click(screen.getByRole("button", { name: "sync:lan.addDevice" }));
@@ -164,4 +166,20 @@ it("lists paired devices on the hub, revokes one, and invites another", async ()
         .map((q) => q.state.data),
     ),
   ).not.toContain(invitation);
+});
+
+it("disables adding devices once every pairing slot is claimed", async () => {
+  const host: LanSyncStatus = {
+    ...unpaired,
+    role: "host",
+    listening: true,
+    paired: true,
+    ready: true,
+    address: "192.168.1.10:18457",
+    peers: Array.from({ length: unpaired.maxPeers }, (_, i) => ({ deviceId: `phone-${i}` })),
+  };
+  mocks.status.mockResolvedValue(host);
+  mount();
+  expect(await screen.findByText("phone-0")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "sync:lan.addDevice" })).toBeDisabled();
 });

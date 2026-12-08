@@ -105,6 +105,9 @@ pub struct LanStatus {
     error: Option<String>,
     /// Devices paired with this hub; empty for clients.
     peers: Vec<LanPeerStatus>,
+    /// How many devices a hub can pair; the UI caps the add-device flow at
+    /// this many claimed peers.
+    max_peers: usize,
 }
 
 fn load(context: &ServiceContext) -> Result<Option<Config>, String> {
@@ -421,7 +424,22 @@ async fn receive(context: &Arc<ServiceContext>, body: &str) -> Result<String, St
             }
         }
         Action::Acknowledge { event_ids } => {
-            acknowledge(context, event_ids).await?;
+            for id in &event_ids {
+                uuid::Uuid::parse_str(id).map_err(|_| "Invalid acknowledgement")?;
+            }
+            // Per-peer: a forwarded row leaves the outbox only once every
+            // claimed peer acked it. A single shared "sent" flag let the first
+            // ack drop the page before the remaining peers saw it.
+            let claimed: Vec<String> = config
+                .peers
+                .iter()
+                .filter_map(|peer| peer.device_id.clone())
+                .collect();
+            context
+                .app_sync_repository()
+                .record_lan_peer_acks(request.device_id.clone(), event_ids, claimed)
+                .await
+                .map_err(|_| "Could not save acknowledgement")?;
             Reply::Acknowledged
         }
     };
@@ -629,14 +647,18 @@ pub async fn lan_sync_status(state: ProfileAccess) -> Result<LanStatus, String> 
                     .collect()
             })
             .unwrap_or_default(),
+        max_peers: MAX_PEERS,
     })
 }
 
+/// Starts (or restarts) the hub and returns an invitation for one more
+/// device. `None` means every slot is claimed: the hub still serves its
+/// paired devices, there is simply no new invitation to show.
 #[tauri::command]
 pub async fn lan_sync_host(
     address: Option<String>,
     state: ProfileAccess,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if cfg!(mobile) {
         return Err("Host Wi-Fi sync from the desktop application".into());
     }
@@ -679,10 +701,15 @@ pub async fn lan_sync_host(
         config.invitation.address = parsed;
     }
     config.invitation.validate()?;
+    ensure_listener(&context, &config).await?;
+    let has_open_slot =
+        config.peers.len() < MAX_PEERS || config.peers.iter().any(|peer| peer.device_id.is_none());
+    if !has_open_slot {
+        return Ok(None);
+    }
     let invitation = current_invitation(&mut config)?;
     save(&context, &config)?;
-    ensure_listener(&context, &config).await?;
-    Ok(invitation)
+    Ok(Some(invitation))
 }
 
 /// Shows an invitation for one more device. A not-yet-claimed invitation is
@@ -722,6 +749,19 @@ pub async fn lan_sync_revoke_peer(device_id: String, state: ProfileAccess) -> Re
     if config.peers.len() == before {
         return Err("This device is not paired over Wi-Fi".into());
     }
+    // The revoked peer can no longer ack. Drop its acks so they cannot
+    // accumulate, and flip rows the remaining peers already acked instead of
+    // holding them for a peer that will never come back.
+    let remaining: Vec<String> = config
+        .peers
+        .iter()
+        .filter_map(|peer| peer.device_id.clone())
+        .collect();
+    context
+        .app_sync_repository()
+        .remove_lan_peer_acks(device_id, remaining)
+        .await
+        .map_err(|_| "Could not clean up Wi-Fi acknowledgements")?;
     save(&context, &config)
 }
 

@@ -23,7 +23,8 @@ use crate::db::{get_connection, WriteHandle};
 use crate::errors::StorageError;
 use crate::schema::{
     activities, addon_storage, spending_preset_rule_deletions, sync_applied_events, sync_cursor,
-    sync_device_config, sync_engine_state, sync_entity_metadata, sync_outbox, sync_table_state,
+    sync_device_config, sync_engine_state, sync_entity_metadata, sync_lan_peer_acks, sync_outbox,
+    sync_table_state,
 };
 use crate::spending::deterministic_ids::preset_rule_deletion_id;
 use crate::sync::broker_activity_patch::{
@@ -1530,6 +1531,72 @@ fn resolve_payload_key_version(conn: &mut SqliteConnection, requested_version: i
         .and_then(|row| row.key_version)
         .unwrap_or(1)
         .max(1))
+}
+
+/// Marks every unsent outbox row that all peers still receiving it have
+/// acknowledged, then deletes those rows' acks. A row's originating peer is
+/// exempt because a peer never receives its own events, and acks from peers
+/// that are no longer claimed are ignored. Rows any receiving peer has not
+/// acked stay pending. The pending set is small: peers drain it continuously.
+fn flip_fully_acked_lan_rows(
+    conn: &mut SqliteConnection,
+    claimed_peer_device_ids: &[String],
+) -> Result<()> {
+    if claimed_peer_device_ids.is_empty() {
+        return Ok(());
+    }
+    let pending_status = enum_to_db(&SyncOutboxStatus::Pending)?;
+    let candidates: Vec<(String, Option<String>)> = sync_outbox::table
+        .filter(sync_outbox::status.eq(&pending_status))
+        .filter(sync_outbox::sent.eq(0))
+        .select((sync_outbox::event_id, sync_outbox::device_id))
+        .get_results(conn)
+        .map_err(StorageError::from)?;
+    let candidate_ids: Vec<String> = candidates
+        .iter()
+        .map(|(event_id, _)| event_id.clone())
+        .collect();
+    let mut acked_by: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in candidate_ids.chunks(400) {
+        let acks: Vec<(String, String)> = sync_lan_peer_acks::table
+            .filter(sync_lan_peer_acks::event_id.eq_any(chunk))
+            .select((sync_lan_peer_acks::device_id, sync_lan_peer_acks::event_id))
+            .get_results(conn)
+            .map_err(StorageError::from)?;
+        for (device_id, event_id) in acks {
+            acked_by.entry(event_id).or_default().push(device_id);
+        }
+    }
+    let fully_acked: Vec<&String> = candidates
+        .iter()
+        .filter(|(event_id, originator)| {
+            claimed_peer_device_ids.iter().all(|peer| {
+                originator.as_deref() == Some(peer.as_str())
+                    || acked_by
+                        .get(event_id)
+                        .is_some_and(|acks| acks.iter().any(|ack| ack == peer))
+            })
+        })
+        .map(|(event_id, _)| event_id)
+        .collect();
+    for chunk in fully_acked.chunks(400) {
+        diesel::update(sync_outbox::table.filter(sync_outbox::event_id.eq_any(chunk)))
+            .set((
+                sync_outbox::sent.eq(1),
+                sync_outbox::status.eq(enum_to_db(&SyncOutboxStatus::Sent)?),
+                sync_outbox::next_retry_at.eq::<Option<String>>(None),
+                sync_outbox::last_error.eq::<Option<String>>(None),
+                sync_outbox::last_error_code.eq::<Option<String>>(None),
+            ))
+            .execute(conn)
+            .map_err(StorageError::from)?;
+        diesel::delete(
+            sync_lan_peer_acks::table.filter(sync_lan_peer_acks::event_id.eq_any(chunk)),
+        )
+        .execute(conn)
+        .map_err(StorageError::from)?;
+    }
+    Ok(())
 }
 
 fn resolve_local_device_id(conn: &mut SqliteConnection) -> Option<String> {
@@ -3143,8 +3210,9 @@ impl AppSyncRepository {
     /// The LAN hub forwards one peer's page to its other peers. Remote apply
     /// never echoes to the outbox (the cloud relay fans out instead), so
     /// without this queued copy a hub could not pass one device's edits to
-    /// another. Each forwarded event becomes a fresh unsent outbox row with a
-    /// new event id. Rows carry the originating peer's device id so
+    /// another. Each forwarded row keeps the sender's event id, so a resend of
+    /// the same page — a committed push whose response was lost — cannot
+    /// duplicate the queue. Rows carry the originating peer's device id so
     /// `list_lan_pending_outbox` never echoes a peer's own events back to it.
     /// Entity metadata is left to the applied page, which already recorded it.
     pub async fn enqueue_lan_forward_events(
@@ -3159,9 +3227,9 @@ impl AppSyncRepository {
             .exec(move |conn| {
                 let payload_key_version = resolve_payload_key_version(conn, 0)?;
                 let now = Utc::now().to_rfc3339();
-                for (entity, entity_id, op, _, client_timestamp, _, payload) in &events {
+                for (entity, entity_id, op, event_id, client_timestamp, _, payload) in &events {
                     let row = SyncOutboxEventDB {
-                        event_id: Uuid::now_v7().to_string(),
+                        event_id: event_id.clone(),
                         entity: enum_to_db(entity)?,
                         entity_id: entity_id.clone(),
                         op: enum_to_db(op)?,
@@ -3179,6 +3247,8 @@ impl AppSyncRepository {
                     };
                     diesel::insert_into(sync_outbox::table)
                         .values(&row)
+                        .on_conflict(sync_outbox::event_id)
+                        .do_nothing()
                         .execute(conn)
                         .map_err(StorageError::from)?;
                 }
@@ -3187,10 +3257,83 @@ impl AppSyncRepository {
             .await
     }
 
+    /// Records one peer's acknowledgement of the events it received. A
+    /// forwarded row leaves the outbox only once every claimed peer acked it:
+    /// one shared `sent` flag let the first ack drop the row before the
+    /// remaining peers saw it. Ids the hub does not hold as unsent are ignored
+    /// instead of accumulating.
+    pub async fn record_lan_peer_acks(
+        &self,
+        device_id: String,
+        event_ids: Vec<String>,
+        peer_device_ids: Vec<String>,
+    ) -> Result<()> {
+        if event_ids.is_empty() || peer_device_ids.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .exec(move |conn| {
+                let pending_status = enum_to_db(&SyncOutboxStatus::Pending)?;
+                let mut ackable = Vec::new();
+                // SQLite variable limits also apply to a large snapshot boundary.
+                for chunk in event_ids.chunks(400) {
+                    ackable.extend(
+                        sync_outbox::table
+                            .filter(sync_outbox::event_id.eq_any(chunk))
+                            .filter(sync_outbox::status.eq(&pending_status))
+                            .filter(sync_outbox::sent.eq(0))
+                            .select(sync_outbox::event_id)
+                            .get_results::<String>(conn)
+                            .map_err(StorageError::from)?,
+                    );
+                }
+                if !ackable.is_empty() {
+                    let rows: Vec<_> = ackable
+                        .iter()
+                        .map(|id| {
+                            (
+                                sync_lan_peer_acks::device_id.eq(device_id.as_str()),
+                                sync_lan_peer_acks::event_id.eq(id.as_str()),
+                            )
+                        })
+                        .collect();
+                    diesel::insert_into(sync_lan_peer_acks::table)
+                        .values(rows)
+                        .on_conflict((sync_lan_peer_acks::device_id, sync_lan_peer_acks::event_id))
+                        .do_nothing()
+                        .execute(conn)
+                        .map_err(StorageError::from)?;
+                }
+                flip_fully_acked_lan_rows(conn, &peer_device_ids)
+            })
+            .await
+    }
+
+    /// Drops a revoked peer's acks, then flips rows the remaining peers
+    /// already acked. Without this the revoked peer would hold fully delivered
+    /// rows in the outbox forever; rows the remaining peers have not acked
+    /// stay pending for their next sync.
+    pub async fn remove_lan_peer_acks(
+        &self,
+        device_id: String,
+        remaining_peer_device_ids: Vec<String>,
+    ) -> Result<()> {
+        self.writer
+            .exec(move |conn| {
+                diesel::delete(
+                    sync_lan_peer_acks::table.filter(sync_lan_peer_acks::device_id.eq(device_id)),
+                )
+                .execute(conn)
+                .map_err(StorageError::from)?;
+                flip_fully_acked_lan_rows(conn, &remaining_peer_device_ids)
+            })
+            .await
+    }
+
     /// The LAN hub serves each peer every pending row the peer did not
-    /// originate. Forwarded rows carry the originating peer's device id, so
-    /// neither the sender's reply nor any later page echoes a peer's own
-    /// events back to it.
+    /// originate and has not acknowledged. Forwarded rows carry the
+    /// originating peer's device id, so neither the sender's reply nor any
+    /// later page echoes a peer's own events back to it. Clients pass `None`.
     pub fn list_lan_pending_outbox(
         &self,
         exclude_device_id: Option<&str>,
@@ -3199,7 +3342,10 @@ impl AppSyncRepository {
         let mut conn = get_connection(&self.pool)?;
         let now = Utc::now().to_rfc3339();
         let pending_status = enum_to_db(&SyncOutboxStatus::Pending)?;
-        let query = sync_outbox::table
+        // Declared before the query: the boxed statement borrows the acked
+        // list and must not outlive it.
+        let mut acked: Vec<String> = Vec::new();
+        let mut query = sync_outbox::table
             .filter(
                 sync_outbox::status
                     .eq(pending_status)
@@ -3209,23 +3355,36 @@ impl AppSyncRepository {
                 sync_outbox::next_retry_at
                     .is_null()
                     .or(sync_outbox::next_retry_at.le(now)),
+            )
+            .into_boxed();
+        if let Some(exclude) = exclude_device_id {
+            query = query.filter(
+                sync_outbox::device_id
+                    .is_null()
+                    .or(sync_outbox::device_id.ne(exclude)),
             );
-        let rows = match exclude_device_id {
-            Some(exclude) => query
-                .filter(
-                    sync_outbox::device_id
-                        .is_null()
-                        .or(sync_outbox::device_id.ne(exclude)),
-                )
-                .order(sync_outbox::created_at.asc())
-                .limit(limit_value)
-                .load::<SyncOutboxEventDB>(&mut conn),
-            None => query
-                .order(sync_outbox::created_at.asc())
-                .limit(limit_value)
-                .load::<SyncOutboxEventDB>(&mut conn),
+            // A peer already acknowledged these events: they wait for the
+            // remaining peers' acks, not for another page to this peer.
+            acked = sync_lan_peer_acks::table
+                .filter(sync_lan_peer_acks::device_id.eq(exclude))
+                .select(sync_lan_peer_acks::event_id)
+                .get_results(&mut conn)
+                .map_err(StorageError::from)?;
         }
-        .map_err(StorageError::from)?;
+        if !acked.is_empty() {
+            query = query.filter(diesel::dsl::not(sync_outbox::event_id.eq_any(&acked)));
+        }
+        // created_at has second precision and one batch shares its timestamp,
+        // so rowid breaks ties in queue order: a page must apply in the order
+        // its events were created, or foreign keys can fail mid-page.
+        let rows = query
+            .order((
+                sync_outbox::created_at.asc(),
+                diesel::dsl::sql::<diesel::sql_types::BigInt>("rowid").asc(),
+            ))
+            .limit(limit_value)
+            .load::<SyncOutboxEventDB>(&mut conn)
+            .map_err(StorageError::from)?;
         rows.into_iter().map(to_outbox_event).collect()
     }
 
