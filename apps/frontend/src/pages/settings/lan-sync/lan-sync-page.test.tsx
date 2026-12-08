@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   tick: vi.fn(),
   update: vi.fn(),
   disconnect: vi.fn(),
+  invite: vi.fn(),
+  revoke: vi.fn(),
 }));
 vi.mock("@/adapters", () => ({
   getLanSyncStatus: mocks.status,
@@ -23,6 +25,8 @@ vi.mock("@/adapters", () => ({
   tickLanSync: mocks.tick,
   updateLanSyncAddress: mocks.update,
   disconnectLanSync: mocks.disconnect,
+  inviteLanSyncPeer: mocks.invite,
+  revokeLanSyncPeer: mocks.revoke,
 }));
 vi.mock("@/hooks/use-platform", () => ({
   usePlatform: () => ({ isTauri: mocks.native, isMobile: mocks.mobile, loading: false }),
@@ -43,6 +47,8 @@ const unpaired: LanSyncStatus = {
   ready: false,
   lastSyncAt: null,
   error: null,
+  peers: [],
+  maxPeers: 3,
 };
 beforeEach(() => {
   vi.resetAllMocks();
@@ -125,4 +131,55 @@ it("lets Android join, then offers retry and disconnect when the desktop is unav
   fireEvent.click(screen.getByRole("button", { name: "sync:lan.disconnect" }));
   await waitFor(() => expect(mocks.disconnect).toHaveBeenCalledOnce());
   await waitFor(() => expect(screen.getByRole("button", { name: "sync:lan.join" })).toBeDisabled());
+});
+
+it("lists paired devices on the hub, revokes one, and invites another", async () => {
+  const host: LanSyncStatus = {
+    ...unpaired,
+    role: "host",
+    listening: true,
+    paired: true,
+    ready: true,
+    address: "192.168.1.10:18457",
+    peers: [{ deviceId: "paired-phone-id" }],
+  };
+  mocks.status.mockResolvedValue(host);
+  mocks.revoke.mockImplementation(() => {
+    mocks.status.mockResolvedValue({ ...host, peers: [] });
+    return Promise.resolve();
+  });
+  const invitation = "wealthfolio-lan-v1:second-device-credential";
+  mocks.invite.mockResolvedValue(invitation);
+  const { client } = mount();
+  expect(await screen.findByText("paired-phone-id")).toBeInTheDocument();
+  // The accessible name carries the device id so peers are distinguishable.
+  fireEvent.click(screen.getByRole("button", { name: "sync:lan.revoke paired-phone-id" }));
+  await waitFor(() => expect(mocks.revoke).toHaveBeenCalledWith("paired-phone-id"));
+  await waitFor(() => expect(screen.queryByText("paired-phone-id")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "sync:lan.addDevice" }));
+  expect(await screen.findByDisplayValue(invitation)).toHaveAttribute("readonly");
+  expect(
+    JSON.stringify(
+      client
+        .getQueryCache()
+        .getAll()
+        .map((q) => q.state.data),
+    ),
+  ).not.toContain(invitation);
+});
+
+it("disables adding devices once every pairing slot is claimed", async () => {
+  const host: LanSyncStatus = {
+    ...unpaired,
+    role: "host",
+    listening: true,
+    paired: true,
+    ready: true,
+    address: "192.168.1.10:18457",
+    peers: Array.from({ length: unpaired.maxPeers }, (_, i) => ({ deviceId: `phone-${i}` })),
+  };
+  mocks.status.mockResolvedValue(host);
+  mount();
+  expect(await screen.findByText("phone-0")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "sync:lan.addDevice" })).toBeDisabled();
 });

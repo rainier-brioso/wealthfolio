@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS sync_lan_peer_acks;

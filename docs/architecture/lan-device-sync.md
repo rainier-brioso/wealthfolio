@@ -1,7 +1,7 @@
 # Local Wi-Fi device sync
 
-This fork adds an opt-in, encrypted, one-to-one connection between a desktop
-profile and a native mobile profile. The desktop listens only while its profile
+This fork adds an opt-in, encrypted, one-to-many connection between a desktop
+profile and native mobile profiles. The desktop listens only while its profile
 is unlocked. Both devices keep their own SQLite database and exchange the
 existing transactional outbox events. Connect accounts and subscriptions are not
 used. Connect device sync and LAN sync must not share a profile.
@@ -36,10 +36,11 @@ The invitation contains a private IPv4 address, port and random 256-bit secret.
 Transfer it privately between your own devices. Payloads are authenticated and
 encrypted before HTTP; the secret is never sent in URLs, headers or plaintext
 requests. Connections reject public addresses, proxies and redirects. Changing
-Wi-Fi/IP requires updating the desktop address on the mobile device. The first
-version intentionally supports one paired mobile per desktop, manual address
-entry and QR scanning, without mDNS or an Internet relay. Existing market-data
-providers retain their own behavior; this feature changes only device transport.
+Wi-Fi/IP requires updating the desktop address on the mobile device. The host
+supports up to three paired devices (`MAX_PEERS` in
+`apps/tauri/src/commands/lan_sync.rs`), with manual address entry and QR
+scanning, without mDNS or an Internet relay. Existing market-data providers
+retain their own behavior; this feature changes only device transport.
 
 ## Trying it
 
@@ -55,7 +56,9 @@ protocol.
 3. Build Android with
    `pnpm tauri android build --debug --apk --target aarch64 --ci`. The debug APK
    is **Wealthfolio LAN**, with application ID `com.teymz.wealthfolio.lan`; it
-   can coexist with the original store app.
+   can coexist with the original store app. On Windows, Tauri's packaging can
+   fail on native-library symbolic links;
+   `scripts/build-android-lan-preview.ps1` encapsulates the verified fallback.
 4. In an empty Android profile, open the same setting, scan the QR or paste the
    invitation, and select **Join desktop**. Keep both devices on the same LAN
    for the initial import.
@@ -65,11 +68,11 @@ protocol.
    unlocked even when its window is not focused.
 
 If the desktop IP changes, start the host on its new address and update the
-address on the mobile; keep the pairing key. To replace the mobile, disconnect
-on the desktop and generate a new invitation. Disconnecting keeps local
-portfolio data. A populated mobile profile cannot be joined to a new desktop;
-use a new empty profile. Provider credentials and installation-local settings
-remain local, as in the upstream sync table filters.
+address on the mobile; keep the pairing key. To replace a paired device, revoke
+it from the host's paired-devices list and generate a new invitation.
+Disconnecting keeps local portfolio data. A populated mobile profile cannot be
+joined to a new desktop; use a new empty profile. Provider credentials and
+installation-local settings remain local, as in the upstream sync table filters.
 
 The Android project currently targets SDK 36. Local connections use its existing
 INTERNET permission. When moving to target SDK 37, implement Android's

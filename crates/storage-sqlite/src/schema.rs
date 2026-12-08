@@ -552,6 +552,15 @@ diesel::table! {
     }
 }
 
+// Per-peer acknowledgements of LAN-forwarded outbox events. A forwarded row
+// leaves the outbox only once every claimed peer acked it.
+diesel::table! {
+    sync_lan_peer_acks (device_id, event_id) {
+        device_id -> Text,
+        event_id -> Text,
+    }
+}
+
 diesel::table! {
     sync_table_state (table_name) {
         table_name -> Text,
@@ -934,6 +943,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     sync_device_config,
     sync_engine_state,
     sync_entity_metadata,
+    sync_lan_peer_acks,
     sync_outbox,
     sync_table_state,
     taxonomies,

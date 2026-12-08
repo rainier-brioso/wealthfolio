@@ -67,7 +67,7 @@ async fn account(context: &ServiceContext, name: &str) -> String {
         .id
 }
 
-async fn host(context: &Arc<ServiceContext>) -> Config {
+async fn host(context: &Arc<ServiceContext>) -> (Config, Invitation) {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test address");
@@ -77,7 +77,7 @@ async fn host(context: &Arc<ServiceContext>) -> Config {
     };
     drop(socket);
     let id = uuid::Uuid::new_v4().to_string();
-    let config = Config {
+    let mut config = Config {
         invitation: Invitation {
             address,
             pairing_id: uuid::Uuid::new_v4().to_string(),
@@ -87,14 +87,18 @@ async fn host(context: &Arc<ServiceContext>) -> Config {
             app_version: env!("CARGO_PKG_VERSION").into(),
         },
         device_id: id,
+        peers: Vec::new(),
         peer_id: None,
         host: true,
     };
+    let invitation =
+        Invitation::decode(&current_invitation(&mut config).expect("create first invitation"))
+            .expect("decode first invitation");
     save(context, &config).expect("save test host pairing");
     ensure_listener(context, &config)
         .await
         .expect("start test host listener");
-    config
+    (config, invitation)
 }
 
 fn client(invitation: Invitation) -> Config {
@@ -102,6 +106,7 @@ fn client(invitation: Invitation) -> Config {
         peer_id: Some(invitation.host_id.clone()),
         invitation,
         device_id: uuid::Uuid::new_v4().to_string(),
+        peers: Vec::new(),
         host: false,
     }
 }
@@ -111,8 +116,8 @@ async fn wifi_bootstrap_bidirectional_offline_retry_and_duplicate_delivery() {
     let (_dir_a, runtime_a, desktop) = fixture().await;
     let (_dir_b, runtime_b, mobile) = fixture().await;
     let baseline = account(&desktop, "Before pairing").await;
-    let host = host(&desktop).await;
-    let client = client(host.invitation.clone());
+    let (host, invitation) = host(&desktop).await;
+    let client = client(invitation);
     save(&mobile, &client).unwrap();
     cycle(&mobile, &client).await.unwrap();
     assert!(!mobile
@@ -125,14 +130,14 @@ async fn wifi_bootstrap_bidirectional_offline_retry_and_duplicate_delivery() {
         .unwrap()
         .iter()
         .any(|a| a.id == baseline));
-    assert!(pending(&desktop).await.unwrap().is_empty());
+    assert!(pending(&desktop, None).await.unwrap().is_empty());
 
     desktop.lan_sync.stop().await;
     let mobile_id = account(&mobile, "Created offline on mobile").await;
     let desktop_id = account(&desktop, "Created offline on desktop").await;
-    let queued = pending(&mobile).await.unwrap();
+    let queued = pending(&mobile, None).await.unwrap();
     assert!(cycle(&mobile, &client).await.is_err());
-    assert_eq!(pending(&mobile).await.unwrap().len(), queued.len());
+    assert_eq!(pending(&mobile, None).await.unwrap().len(), queued.len());
     ensure_listener(&desktop, &host).await.unwrap();
 
     // Simulate a committed push whose response was lost: resend the identical
@@ -155,7 +160,7 @@ async fn wifi_bootstrap_bidirectional_offline_retry_and_duplicate_delivery() {
         for id in [&baseline, &mobile_id, &desktop_id] {
             assert_eq!(accounts.iter().filter(|a| &a.id == id).count(), 1);
         }
-        assert!(pending(context).await.unwrap().is_empty());
+        assert!(pending(context, None).await.unwrap().is_empty());
     }
     // Concurrent offline edits of the same row use the existing LWW rule.
     for (context, name) in [(&desktop, "Desktop edit"), (&mobile, "Latest mobile edit")] {
@@ -234,8 +239,8 @@ async fn wifi_join_refuses_to_replace_an_existing_portfolio() {
     let (_dir_a, runtime_a, desktop) = fixture().await;
     let (_dir_b, runtime_b, mobile) = fixture().await;
     let existing = account(&mobile, "Keep me").await;
-    let host = host(&desktop).await;
-    let config = client(host.invitation.clone());
+    let (_host, invitation) = host(&desktop).await;
+    let config = client(invitation);
     assert!(bootstrap(&mobile, &config)
         .await
         .unwrap_err()
@@ -246,7 +251,12 @@ async fn wifi_join_refuses_to_replace_an_existing_portfolio() {
         .unwrap()
         .iter()
         .any(|a| a.id == existing));
-    assert!(load(&desktop).unwrap().unwrap().peer_id.is_none());
+    assert!(load(&desktop)
+        .unwrap()
+        .unwrap()
+        .peers
+        .iter()
+        .all(|peer| peer.device_id.is_none()));
     desktop.lan_sync.stop().await;
     runtime_a.shutdown_for_test().await;
     runtime_b.shutdown_for_test().await;
@@ -257,8 +267,8 @@ async fn wifi_recovers_lost_initial_ack_without_overwriting_offline_mobile_edits
     let (_dir_a, runtime_a, desktop) = fixture().await;
     let (_dir_b, runtime_b, mobile) = fixture().await;
     let baseline = account(&desktop, "Initial desktop account").await;
-    let host = host(&desktop).await;
-    let client = client(host.invitation.clone());
+    let (host, invitation) = host(&desktop).await;
+    let client = client(invitation);
     save(&mobile, &client).unwrap();
     let Reply::Snapshot { blob, event_ids } =
         lan::call(&client.invitation, &client.device_id, Action::Bootstrap)
@@ -300,11 +310,84 @@ async fn wifi_recovers_lost_initial_ack_without_overwriting_offline_mobile_edits
         for id in [&baseline, &mobile_edit, &desktop_edit] {
             assert_eq!(accounts.iter().filter(|a| &a.id == id).count(), 1);
         }
-        assert!(pending(context).await.unwrap().is_empty());
+        assert!(pending(context, None).await.unwrap().is_empty());
     }
     desktop.lan_sync.stop().await;
     runtime_a.shutdown_for_test().await;
     runtime_b.shutdown_for_test().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wifi_hub_forwards_between_two_devices_and_revokes_one() {
+    let (_dir_a, runtime_a, desktop) = fixture().await;
+    let (_dir_b, runtime_b, phone) = fixture().await;
+    let (_dir_c, runtime_c, tablet) = fixture().await;
+    let baseline = account(&desktop, "Hub baseline").await;
+    let (_host, invitation) = host(&desktop).await;
+
+    let first = client(invitation);
+    save(&phone, &first).unwrap();
+    cycle(&phone, &first).await.unwrap();
+
+    // The hub issues a second invitation for another device. The claimed
+    // first peer keeps its own key.
+    let mut config = load(&desktop).unwrap().unwrap();
+    config.peers.retain(|peer| peer.device_id.is_some());
+    let second_invitation = Invitation::decode(&current_invitation(&mut config).unwrap()).unwrap();
+    save(&desktop, &config).unwrap();
+    let second = client(second_invitation);
+    save(&tablet, &second).unwrap();
+    cycle(&tablet, &second).await.unwrap();
+    for context in [&phone, &tablet] {
+        assert!(context
+            .account_service()
+            .get_all_accounts()
+            .unwrap()
+            .iter()
+            .any(|a| a.id == baseline));
+    }
+
+    // An edit on the phone reaches the tablet through the hub's outbox.
+    let phone_edit = account(&phone, "Phone edit").await;
+    cycle(&phone, &first).await.unwrap();
+    cycle(&tablet, &second).await.unwrap();
+    for context in [&desktop, &phone, &tablet] {
+        assert!(context
+            .account_service()
+            .get_all_accounts()
+            .unwrap()
+            .iter()
+            .any(|a| a.id == phone_edit));
+    }
+    assert!(pending(&desktop, None).await.unwrap().is_empty());
+
+    // Revoking the phone blocks its next sync but not the tablet's.
+    let mut config = load(&desktop).unwrap().unwrap();
+    config
+        .peers
+        .retain(|peer| peer.device_id.as_deref() != Some(first.device_id.as_str()));
+    save(&desktop, &config).unwrap();
+    let _later = account(&phone, "Later phone edit").await;
+    assert!(cycle(&phone, &first).await.is_err());
+    let desktop_edit = account(&desktop, "Desktop edit after revoke").await;
+    cycle(&tablet, &second).await.unwrap();
+    assert!(tablet
+        .account_service()
+        .get_all_accounts()
+        .unwrap()
+        .iter()
+        .any(|a| a.id == desktop_edit));
+    assert!(!phone
+        .account_service()
+        .get_all_accounts()
+        .unwrap()
+        .iter()
+        .any(|a| a.id == desktop_edit));
+
+    desktop.lan_sync.stop().await;
+    runtime_a.shutdown_for_test().await;
+    runtime_b.shutdown_for_test().await;
+    runtime_c.shutdown_for_test().await;
 }
 
 #[tokio::test]

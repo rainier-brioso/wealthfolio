@@ -139,6 +139,27 @@ Run commands from the repository root unless noted. Use the Node version in
 | Focused Rust tests         | `cargo test --locked -p <crate> <test_filter>`                                 |
 | Rust runtime compilation   | `cargo check --locked -p wealthfolio-app -p wealthfolio-server`                |
 
+For packaged desktop and Android builds, and for installing an APK on a device
+over Wi-Fi, see [docs/build-and-install.md](docs/build-and-install.md).
+
+## Verifying runtime state before debugging behavior
+
+Packaged and sideloaded builds make it easy to run or inspect the wrong
+artifact, and a stale binary or an identity swap looks like a product bug.
+Before debugging behavior that surprises the user, confirm:
+
+- The running desktop process path and start time (for example
+  `Get-Process *ealthfolio* | Select-Object Path, StartTime`); copies left in
+  `target/` can be months older than the source and keep old behavior.
+- Which identity's data store is live (`%APPDATA%\<identifier>` on Windows);
+  release and development identities never share profiles.
+- On Android: installed `versionCode`, `lastUpdateTime`, and the signing
+  certificate (`apksigner verify --print-certs`), since update in place requires
+  the same certificate as the installed app.
+
+Recipes and the identity-to-store matrix live in
+[docs/build-and-install.md](docs/build-and-install.md).
+
 ## Validation by change
 
 Start with focused regression checks, then cover the affected consumers. After

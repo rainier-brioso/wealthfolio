@@ -1,7 +1,9 @@
 import {
   disconnectLanSync,
   getLanSyncStatus,
+  inviteLanSyncPeer,
   joinLanSync,
+  revokeLanSyncPeer,
   startLanSyncHost,
   tickLanSync,
   updateLanSyncAddress,
@@ -109,6 +111,34 @@ function LanSyncProfile({ profileId }: { profileId: string | undefined }) {
                   </p>
                 </div>
               )}
+              {status?.role === "host" && status.peers.length > 0 && (
+                <div className="space-y-2">
+                  <p className="font-medium">{t("sync:lan.pairedDevices")}</p>
+                  <ul className="space-y-2">
+                    {status.peers.map((peer) => (
+                      <li key={peer.deviceId} className="flex items-center justify-between gap-2">
+                        <span
+                          className="min-w-0 truncate font-mono text-xs"
+                          dir="ltr"
+                          title={peer.deviceId}
+                        >
+                          {peer.deviceId}
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`${t("sync:lan.revoke")} ${peer.deviceId}`}
+                          onClick={() => void run(() => revokeLanSyncPeer(peer.deviceId))}
+                        >
+                          {t("sync:lan.revoke")}
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="text-muted-foreground text-sm">{t("sync:lan.revokeHint")}</p>
+                </div>
+              )}
               {(!status?.role || status.role === "host") && !isMobile && (
                 <>
                   <label className="block space-y-2">
@@ -124,12 +154,25 @@ function LanSyncProfile({ profileId }: { profileId: string | undefined }) {
                     disabled={busy || loading}
                     onClick={() =>
                       void run(async () => {
-                        setHostInvitation(await startLanSyncHost(address || undefined));
+                        setHostInvitation((await startLanSyncHost(address || undefined)) ?? "");
                       })
                     }
                   >
                     {t("sync:lan.start")}
                   </Button>
+                  {status?.role === "host" && (
+                    <Button
+                      variant="outline"
+                      disabled={busy || loading || status.peers.length >= status.maxPeers}
+                      onClick={() =>
+                        void run(async () => {
+                          setHostInvitation(await inviteLanSyncPeer());
+                        })
+                      }
+                    >
+                      {t("sync:lan.addDevice")}
+                    </Button>
+                  )}
                   {hostInvitation && (
                     <div className="space-y-3">
                       <div className="w-fit rounded bg-white p-4">
