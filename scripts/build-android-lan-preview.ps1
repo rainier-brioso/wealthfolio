@@ -2,7 +2,7 @@
 # arm64, debug. This is the package identity used by the ad-hoc preview
 # installs described in docs/build-and-install.md.
 #
-# The script encapsulates three Windows workarounds discovered while
+# The script encapsulates four Windows workarounds discovered while
 # building this package:
 #
 #   1. Tauri's Android packaging creates symbolic links for native
@@ -16,6 +16,9 @@
 #   3. MIUI/HyperOS phones block adb sideloads with
 #      INSTALL_FAILED_USER_RESTRICTED until "Install via USB" is enabled in
 #      developer options (a device-side step, noted here for awareness).
+#   4. The vendored OpenSSL cross-build needs an MSYS2-style Perl and a GNU
+#      make on PATH, and the generated Makefile must not carry
+#      backslash-qualified tool paths; see the comments below.
 #
 # Usage:
 #   .\scripts\build-android-lan-preview.ps1 [-WhatIf] [-Publish]
@@ -36,16 +39,33 @@ $env:ANDROID_HOME = $androidHome
 $env:NDK_HOME = Join-Path $androidHome "ndk\28.2.13676358"
 $env:PATH = "$androidHome\platform-tools;$env:PATH"
 
-# The vendored OpenSSL cross-build needs Perl and make. Reuse the ad-hoc
-# helpers under target\ when present; docs/android-testing.md describes the
-# setup for a fresh machine.
+# The vendored OpenSSL cross-build needs Perl and make. Perl must be an
+# MSYS2-style implementation (Git for Windows' usr\bin): OpenSSL's Configure
+# rejects native-Win32 perls such as the Strawberry distribution under
+# target\perl-portable when cross-building for a Unix target, so that
+# directory must stay off PATH here. Make comes from the NDK's host prebuilt
+# bin (GNU Make), which the Tauri CLI does not add to PATH; append it so
+# nothing here shadows the tools earlier entries provide.
+# docs/android-testing.md describes the setup for a fresh machine.
 $gitUsrBin = "C:\Program Files\Git\usr\bin"
 if (Test-Path $gitUsrBin) { $env:PATH = "$gitUsrBin;$env:PATH" }
 if (Test-Path "target\perl-support") { $env:PERL5LIB = Join-Path $PWD "target\perl-support" }
-if (Test-Path "target\perl-portable\perl\bin") {
-    # Absolute: Gradle runs after Push-Location, and a relative PATH entry
-    # would resolve against the Android project directory instead.
-    $env:PATH = "$(Join-Path $PWD 'target\perl-portable\perl\bin');$env:PATH"
+$ndkHostBin = Join-Path $env:NDK_HOME "prebuilt\windows-x86_64\bin"
+if (Test-Path $ndkHostBin) { $env:PATH = "$env:PATH;$ndkHostBin" }
+
+# The Tauri CLI passes backslash-qualified tool paths to the cc crate, and
+# OpenSSL's generated Makefile runs recipes under the MSYS sh from Git's
+# usr\bin, which eats those backslashes as escapes. Export the NDK tools
+# with forward slashes under the per-target variables the cc crate prefers
+# over TARGET_*, so the Makefile's CC/AR/RANLIB commands survive the shell.
+$ndkToolBin = Join-Path $env:NDK_HOME "toolchains\llvm\prebuilt\windows-x86_64\bin"
+$ndkClang = Join-Path $ndkToolBin "clang.exe"
+$ndkAr = Join-Path $ndkToolBin "llvm-ar.exe"
+$ndkRanlib = Join-Path $ndkToolBin "llvm-ranlib.exe"
+if ((Test-Path $ndkClang) -and (Test-Path $ndkAr) -and (Test-Path $ndkRanlib)) {
+    $env:CC_aarch64_linux_android = $ndkClang.Replace('\', '/')
+    $env:AR_aarch64_linux_android = $ndkAr.Replace('\', '/')
+    $env:RANLIB_aarch64_linux_android = $ndkRanlib.Replace('\', '/')
 }
 
 function Get-JavaMajor([string]$javaHome) {
