@@ -68,11 +68,11 @@ protocol.
    unlocked even when its window is not focused.
 
 If the desktop IP changes, start the host on its new address and update the
-address on the mobile; keep the pairing key. To replace a paired device,
-revoke it from the host's paired-devices list and generate a new invitation.
-Disconnecting keeps local portfolio data. A populated mobile profile cannot be joined to a new desktop;
-use a new empty profile. Provider credentials and installation-local settings
-remain local, as in the upstream sync table filters.
+address on the mobile; keep the pairing key. To replace a paired device, revoke
+it from the host's paired-devices list and generate a new invitation.
+Disconnecting keeps local portfolio data. A populated mobile profile cannot be
+joined to a new desktop; use a new empty profile. Provider credentials and
+installation-local settings remain local, as in the upstream sync table filters.
 
 The Android project currently targets SDK 36. Local connections use its existing
 INTERNET permission. When moving to target SDK 37, implement Android's

@@ -154,8 +154,8 @@ Before debugging behavior that surprises the user, confirm:
 - Which identity's data store is live (`%APPDATA%\<identifier>` on Windows);
   release and development identities never share profiles.
 - On Android: installed `versionCode`, `lastUpdateTime`, and the signing
-  certificate (`apksigner verify --print-certs`), since update in place
-  requires the same certificate as the installed app.
+  certificate (`apksigner verify --print-certs`), since update in place requires
+  the same certificate as the installed app.
 
 Recipes and the identity-to-store matrix live in
 [docs/build-and-install.md](docs/build-and-install.md).
