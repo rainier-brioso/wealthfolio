@@ -1614,7 +1614,9 @@ export function UploadStep() {
             size="sm"
             className="mb-0"
             title={t("activity:import.importer.mismatchTitle", { name: selectedImporterName })}
-            description={t("activity:import.importer.mismatchDescription")}
+            description={t("activity:import.importer.mismatchDescription", {
+              name: selectedImporterName,
+            })}
           />
         )}
       {fileParsed && !selectedImporter && detectedImporterTemplate && (

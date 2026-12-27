@@ -1084,7 +1084,10 @@ impl ActivityService {
                     "Only cash activities can be reclassified as deposits or withdrawals",
                 ));
             }
-            if self.is_in_transfer_pair(existing)? {
+            // An update that unlinks the pair in the same write (checked
+            // against the current counterpart when the pair is loaded) may
+            // change the type; otherwise the pair must be unlinked first.
+            if activity.unlink_transfer_pair_id.is_none() && self.is_in_transfer_pair(existing)? {
                 return Err(Self::invalid_activity_data(
                     "Unlink the transfer pair before changing its activity type",
                 ));
@@ -2379,6 +2382,8 @@ impl ActivityService {
     fn transfer_retype_update(activity: &Activity, activity_type: &str) -> ActivityUpdate {
         ActivityUpdate {
             unlink_transfer_pair_id: None,
+            retype: false,
+            unlink_transfer_group_id: None,
             split_review: None,
             id: activity.id.clone(),
             account_id: activity.account_id.clone(),
@@ -3090,6 +3095,8 @@ impl ActivityService {
         };
         Ok(Some(ActivityUpdate {
             unlink_transfer_pair_id: None,
+            retype: false,
+            unlink_transfer_group_id: None,
             split_review: update.split_review.clone(),
             id: counterpart.id.clone(),
             account_id: update.account_id.clone(),
@@ -3581,6 +3588,8 @@ impl ActivityService {
         let mut updates = vec![
             ActivityUpdate {
                 unlink_transfer_pair_id: None,
+                retype: false,
+                unlink_transfer_group_id: None,
                 split_review: request.split_review.clone(),
                 id: pair.transfer_out.id.clone(),
                 account_id: request.from_account_id.clone(),
@@ -3607,6 +3616,8 @@ impl ActivityService {
             },
             ActivityUpdate {
                 unlink_transfer_pair_id: None,
+                retype: false,
+                unlink_transfer_group_id: None,
                 split_review: request.split_review.clone(),
                 id: pair.transfer_in.id.clone(),
                 account_id: request.to_account_id.clone(),
@@ -3768,6 +3779,8 @@ impl ActivityService {
 
         let mut counterpart_update = ActivityUpdate {
             unlink_transfer_pair_id: None,
+            retype: false,
+            unlink_transfer_group_id: None,
             split_review: update.split_review.clone(),
             id: counterpart.id.clone(),
             account_id: counterpart.account_id.clone(),
@@ -5588,7 +5601,7 @@ impl ActivityService {
                 provider_symbol: provider_symbol_input,
                 asset_metadata: None,
             };
-            let mut asset = if normalized_symbol_for_lookup.is_none() {
+            let asset = if normalized_symbol_for_lookup.is_none() {
                 self.asset_service.get_asset_by_id(asset_id)?
             } else {
                 self.asset_service
@@ -5604,18 +5617,6 @@ impl ActivityService {
             // is refused before the activity writes anything to it.
             Self::refuse_alternative_kind(Some(&asset.kind))?;
 
-            // Update asset quote mode if specified (for existing assets that need mode change)
-            if let Some(ref mode) = quote_mode {
-                let requested_mode = mode.to_uppercase();
-                let current_mode = asset.quote_mode.as_db_str();
-                if requested_mode != current_mode {
-                    asset = self
-                        .asset_service
-                        .update_quote_mode_silent(&asset.id, &requested_mode)
-                        .await?;
-                }
-            }
-
             resolved_asset_multiplier = Some(asset.contract_multiplier());
             resolved_asset_is_crypto = asset.instrument_type == Some(InstrumentType::Crypto);
 
@@ -5623,9 +5624,7 @@ impl ActivityService {
             // for MANUAL-mode assets. For MARKET-mode assets the unit price is
             // a cost input, not a market price, and writing it here would
             // shadow provider quotes.
-            let is_manual_mode = asset.quote_mode == QuoteMode::Manual
-                || matches!(parsed_quote_mode, Some(QuoteMode::Manual));
-            if is_manual_mode
+            if asset.quote_mode == QuoteMode::Manual
                 && PRICE_BEARING_ACTIVITY_TYPES.contains(&activity.activity_type.as_str())
             {
                 if let Some(unit_price) = activity.unit_price {
@@ -6179,7 +6178,7 @@ impl ActivityService {
                 provider_symbol: provider_symbol_input,
                 asset_metadata: None,
             };
-            let mut asset = if normalized_symbol_for_lookup.is_none() {
+            let asset = if normalized_symbol_for_lookup.is_none() {
                 self.asset_service.get_asset_by_id(asset_id)?
             } else {
                 self.asset_service
@@ -6195,25 +6194,11 @@ impl ActivityService {
             // is refused before the activity writes anything to it.
             Self::refuse_alternative_kind(Some(&asset.kind))?;
 
-            // Update asset quote mode if specified
-            if let Some(ref mode) = quote_mode {
-                let requested_mode = mode.to_uppercase();
-                let current_mode = asset.quote_mode.as_db_str();
-                if requested_mode != current_mode {
-                    asset = self
-                        .asset_service
-                        .update_quote_mode_silent(&asset.id, &requested_mode)
-                        .await?;
-                }
-            }
-
             // Create a quote from the activity price as a fallback, but only
             // for MANUAL-mode assets. For MARKET-mode assets the unit price is
             // a cost input, not a market price, and writing it here would
             // shadow provider quotes.
-            let is_manual_mode = asset.quote_mode == QuoteMode::Manual
-                || matches!(parsed_quote_mode, Some(QuoteMode::Manual));
-            if is_manual_mode
+            if asset.quote_mode == QuoteMode::Manual
                 && PRICE_BEARING_ACTIVITY_TYPES.contains(&activity.activity_type.as_str())
             {
                 if let Some(Some(unit_price)) = activity.unit_price {
@@ -7392,6 +7377,7 @@ impl ActivityServiceTrait for ActivityService {
         date_to: Option<NaiveDate>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse> {
         self.activity_repository.search_activities(
             page,
@@ -7405,6 +7391,7 @@ impl ActivityServiceTrait for ActivityService {
             date_to,
             instrument_type_filter,
             activity_id_filter,
+            asset_id_filter,
         )
     }
 
@@ -7423,6 +7410,7 @@ impl ActivityServiceTrait for ActivityService {
         date_to_utc_exclusive: Option<DateTime<Utc>>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse> {
         self.activity_repository.search_activities_in_utc_range(
             page,
@@ -7436,6 +7424,7 @@ impl ActivityServiceTrait for ActivityService {
             date_to_utc_exclusive,
             instrument_type_filter,
             activity_id_filter,
+            asset_id_filter,
         )
     }
 
@@ -7699,6 +7688,9 @@ impl ActivityServiceTrait for ActivityService {
                 currencies_set.into_iter().collect(),
                 earliest_activity_at_utc,
             );
+            // A leg retyped in a paired unlink can become a split, which
+            // revalues every account holding the asset.
+            self.emit_asset_split_activities_changed([&existing, &updated]);
 
             return Ok(updated);
         }

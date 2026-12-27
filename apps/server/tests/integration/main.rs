@@ -4,6 +4,7 @@
 
 mod activity_import_body_limit;
 mod addon_zip_body_limit;
+mod asset_pricing_mode_api;
 mod cloud_backup_restore;
 mod contribution_limits_api;
 mod database_error_status;
@@ -15,3 +16,4 @@ mod profiles;
 mod spending_rule_delete_api;
 mod storage_paths;
 mod validation_refusal_codes;
+mod valuations_api;

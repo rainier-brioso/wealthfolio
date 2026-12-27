@@ -255,6 +255,7 @@ export const COMMANDS: CommandMap = {
   delete_categorization_rule: { method: "DELETE", path: "/spending/rules" },
   rerun_categorization_rules: { method: "POST", path: "/spending/rules/rerun" },
   rerun_categorization_rules_detailed: { method: "POST", path: "/spending/rules/rerun/detailed" },
+  get_rule_offer: { method: "GET", path: "/spending/rules/offer" },
   preview_categorization_rule: { method: "POST", path: "/spending/rules/preview" },
   preview_categorization_rule_counts: { method: "POST", path: "/spending/rules/preview/counts" },
   list_rule_presets: { method: "GET", path: "/spending/rule-presets" },
@@ -639,6 +640,7 @@ export const invoke = async <T>(command: string, payload?: Record<string, unknow
         filter?: { type: string; accountId?: string; portfolioId?: string; accountIds?: string[] };
         startDate?: string;
         endDate?: string;
+        includeLiabilities?: boolean;
       };
       if (p?.filter) {
         url = `${API_PREFIX}/valuations/history/query`;
@@ -647,6 +649,7 @@ export const invoke = async <T>(command: string, payload?: Record<string, unknow
           filter: p.filter,
           startDate: p.startDate,
           endDate: p.endDate,
+          includeLiabilities: p.includeLiabilities,
         });
         break;
       }
@@ -659,11 +662,12 @@ export const invoke = async <T>(command: string, payload?: Record<string, unknow
       break;
     }
     case "get_latest_valuations": {
-      const p = payload as { accountIds?: string[] };
+      const p = payload as { accountIds?: string[]; includeLiabilities?: boolean };
       const params = new URLSearchParams();
       if (Array.isArray(p?.accountIds)) {
         for (const id of p.accountIds) params.append("accountIds[]", id);
       }
+      if (p?.includeLiabilities) params.set("includeLiabilities", "true");
       const qs = params.toString();
       if (qs) url += `?${qs}`;
       break;
@@ -1632,6 +1636,11 @@ export const invoke = async <T>(command: string, payload?: Record<string, unknow
     case "preview_categorization_rule": {
       const { rule } = payload as { rule: Record<string, unknown> };
       body = JSON.stringify(rule);
+      break;
+    }
+    case "get_rule_offer": {
+      const { activityId } = payload as { activityId: string };
+      url += `/${encodeURIComponent(activityId)}`;
       break;
     }
     case "preview_categorization_rule_counts": {

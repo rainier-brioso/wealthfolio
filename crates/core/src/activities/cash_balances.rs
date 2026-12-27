@@ -216,6 +216,7 @@ mod tests {
     use crate::activities::{
         ActivityStatus, ACTIVITY_SUBTYPE_BONUS, ACTIVITY_SUBTYPE_DIVIDEND_IN_KIND,
         ACTIVITY_SUBTYPE_DRIP, ACTIVITY_SUBTYPE_NOTIONAL_DISTRIBUTION,
+        ACTIVITY_SUBTYPE_OPTION_ASSIGNMENT, ACTIVITY_SUBTYPE_OPTION_EXERCISE,
         ACTIVITY_SUBTYPE_OPTION_EXPIRY, ACTIVITY_SUBTYPE_POSITION_CLOSE,
         ACTIVITY_SUBTYPE_POSITION_OPEN, ACTIVITY_SUBTYPE_REBATE, ACTIVITY_SUBTYPE_REFUND,
         ACTIVITY_SUBTYPE_REIMBURSEMENT, ACTIVITY_SUBTYPE_RETURN_OF_CAPITAL,
@@ -758,6 +759,8 @@ mod tests {
             Some(ACTIVITY_SUBTYPE_REFUND),
             Some(ACTIVITY_SUBTYPE_REIMBURSEMENT),
             Some(ACTIVITY_SUBTYPE_OPTION_EXPIRY),
+            Some(ACTIVITY_SUBTYPE_OPTION_EXERCISE),
+            Some(ACTIVITY_SUBTYPE_OPTION_ASSIGNMENT),
             Some(ACTIVITY_SUBTYPE_RETURN_OF_CAPITAL),
             Some(ACTIVITY_SUBTYPE_NOTIONAL_DISTRIBUTION),
             Some(ACTIVITY_SUBTYPE_POSITION_OPEN),
@@ -816,7 +819,7 @@ mod tests {
             }
         }
 
-        assert_eq!(checked, 2 * 14 * 13 * 4 * 3);
+        assert_eq!(checked, 2 * 14 * 15 * 4 * 3);
         // Cash rows must still reach the comparison, or the table proves nothing.
         assert!(
             compared >= 1_500,
@@ -845,6 +848,7 @@ mod tests {
             instrument_type: Some(instrument_type.to_string()),
             contract_multiplier: None,
             alternative: false,
+            option_expiration: None,
         };
         engine_cash_for(
             account,
