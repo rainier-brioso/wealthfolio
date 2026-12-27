@@ -8,6 +8,7 @@ mod accounts_traits;
 // Re-export the public interface
 pub use accounts_constants::*;
 pub use accounts_model::{
+    account_in_aggregate_scope, deserialize_nullable_string, meta_with_spending_choice,
     normalize_account_number, Account, AccountAccountingSettings, AccountUpdate, CostBasisMethod,
     CostBasisProfile, LotSelectionStrategy, NewAccount, PoolingScope, TrackingMode,
 };

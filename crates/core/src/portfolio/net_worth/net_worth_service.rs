@@ -12,26 +12,37 @@ use super::net_worth_model::{
     NetWorthResponse, StaleAssetInfo, ValuationInfo,
 };
 use super::net_worth_traits::NetWorthServiceTrait;
-use crate::accounts::{account_types, is_liability_account_type, AccountRepositoryTrait};
+use crate::accounts::{
+    account_in_aggregate_scope, account_types, is_liability_account_type, Account, AccountPurpose,
+    AccountRepositoryTrait,
+};
 use crate::assets::loan::{manual_loan_principal, LoanPayment};
 use crate::assets::{AlternativeAssetRepositoryTrait, Asset, AssetKind, AssetRepositoryTrait};
 use crate::constants::DECIMAL_PRECISION;
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::fx::currency::normalize_amount;
-use crate::fx::FxServiceTrait;
+use crate::fx::{FxConversionIssue, FxError, FxServiceTrait};
 use crate::portfolio::coordinator::blocking;
 use crate::portfolio::snapshot::SnapshotServiceTrait;
-use crate::portfolio::valuation::{DailyAccountValuation, ValuationRepositoryTrait};
+use crate::portfolio::valuation::{
+    DailyAccountValuation, ValuationRepositoryTrait, ValuationStatus,
+};
 use crate::quotes::QuoteServiceTrait;
 use crate::utils::time_utils::{
     parse_user_timezone_or_default, user_date_from_utc, DEFAULT_VALUATION_TZ,
 };
 
 /// Number of days after which a valuation is considered stale.
-const STALENESS_THRESHOLD_DAYS: i64 = 90;
+pub const STALENESS_THRESHOLD_DAYS: i64 = 90;
 
 /// Key prefix for a credit-card liability, in the breakdown and the history.
-const CREDIT_CARD_KEY_PREFIX: &str = "CREDIT_CARD:";
+/// History breakdown key prefix for a credit card account's balance.
+pub(crate) const CREDIT_CARD_KEY_PREFIX: &str = "CREDIT_CARD:";
+
+/// Key prefix for money borrowed in an investment or cash account (a margin loan or a
+/// line of credit): the account's cash below zero, shown as a liability rather than as
+/// negative cash. Followed by the account id.
+pub(crate) const BORROWING_KEY_PREFIX: &str = "BORROWING:";
 
 /// Service for calculating net worth.
 #[derive(Clone)]
@@ -129,6 +140,13 @@ impl NetWorthService {
             .collect())
     }
 
+    /// Non-archived accounts that count toward net worth: not those the user left out.
+    fn net_worth_accounts(&self) -> Result<Vec<Account>> {
+        let mut accounts = self.account_repository.list(None, Some(false), None)?;
+        accounts.retain(|a| account_in_aggregate_scope(a, AccountPurpose::NetWorth));
+        Ok(accounts)
+    }
+
     /// Determine the asset category based on account type.
     fn categorize_by_account_type(account_type: &str) -> AssetCategory {
         match account_type {
@@ -205,7 +223,7 @@ impl NetWorthService {
     ) -> Result<Decimal> {
         let local_value = quantity * price * contract_multiplier;
 
-        if asset_currency == base_currency {
+        if local_value.is_zero() || asset_currency == base_currency {
             return Ok(local_value.round_dp(DECIMAL_PRECISION));
         }
 
@@ -220,28 +238,30 @@ impl NetWorthService {
         Ok(converted.round_dp(DECIMAL_PRECISION))
     }
 
-    fn convert_cash_balance_to_base(
+    fn convert_value_to_base(
         &self,
         amount: Decimal,
         currency: &str,
         base_currency: &str,
         date: NaiveDate,
-    ) -> Decimal {
-        if currency == base_currency {
-            return amount;
+        item_id: &str,
+        missing_fx: &mut Vec<FxConversionIssue>,
+    ) -> Option<Decimal> {
+        if amount.is_zero() || currency == base_currency {
+            return Some(amount);
         }
-
         match self
             .fx_service
             .convert_currency_for_date(amount, currency, base_currency, date)
         {
-            Ok(value) => value,
-            Err(error) => {
-                warn!(
-                    "Failed to convert cash {} {} to {}: {}. Using unconverted.",
-                    amount, currency, base_currency, error
-                );
-                amount
+            Ok(value) => Some(value),
+            Err(_) => {
+                missing_fx.push(FxConversionIssue {
+                    item_id: item_id.to_string(),
+                    from_currency: currency.to_string(),
+                    to_currency: base_currency.to_string(),
+                });
+                None
             }
         }
     }
@@ -261,7 +281,7 @@ impl NetWorthService {
     }
 
     /// Get category key string for serialization.
-    fn category_key(category: AssetCategory) -> &'static str {
+    pub(crate) fn category_key(category: AssetCategory) -> &'static str {
         match category {
             AssetCategory::Cash => "cash",
             AssetCategory::Investment => "investments",
@@ -355,20 +375,20 @@ impl NetWorthService {
         LiabilitiesSection { total, breakdown }
     }
 
-    /// Dates each credit-card row by the first day the card owed a balance. The
-    /// history omits a card on days it owes nothing, so without this a card paid
-    /// off before a range looks the same as one opened during it.
-    fn date_credit_card_first_balances(&self, liabilities: &mut LiabilitiesSection) -> Result<()> {
-        let card_account_id = |item: &BreakdownItem| {
-            item.asset_id
-                .as_deref()?
-                .strip_prefix(CREDIT_CARD_KEY_PREFIX)
+    /// Dates each credit-card and borrowing row by the first day the account owed a
+    /// balance. The history omits a card or a margin loan on days nothing is owed, so
+    /// without this one paid off before a range looks the same as one opened during it.
+    fn date_first_balances(&self, liabilities: &mut LiabilitiesSection) -> Result<()> {
+        let owing_account_id = |item: &BreakdownItem| {
+            let key = item.asset_id.as_deref()?;
+            key.strip_prefix(CREDIT_CARD_KEY_PREFIX)
+                .or_else(|| key.strip_prefix(BORROWING_KEY_PREFIX))
                 .map(str::to_string)
         };
         let account_ids: Vec<String> = liabilities
             .breakdown
             .iter()
-            .filter_map(card_account_id)
+            .filter_map(owing_account_id)
             .collect();
         if account_ids.is_empty() {
             return Ok(());
@@ -380,7 +400,7 @@ impl NetWorthService {
             .map(|info| (info.account_id, info.first_negative_date))
             .collect();
         for item in &mut liabilities.breakdown {
-            if let Some(account_id) = card_account_id(item) {
+            if let Some(account_id) = owing_account_id(item) {
                 item.first_value_date = first_balance_dates.get(&account_id).copied();
             }
         }
@@ -392,6 +412,7 @@ impl NetWorthService {
     /// no market data to keep up to date.
     fn calculate_staleness(
         valuations: &[ValuationInfo],
+        unconverted_dates: &[(String, Option<String>, NaiveDate)],
         reference_date: NaiveDate,
     ) -> (Option<NaiveDate>, Vec<StaleAssetInfo>) {
         // Exclude cash-like balances (no market data to update) and paid-off
@@ -404,19 +425,26 @@ impl NetWorthService {
                 !(v.is_cash_like
                     || (v.category == AssetCategory::Liability && v.market_value_base.is_zero()))
             })
+            .map(|v| (&v.asset_id, &v.name, v.valuation_date))
+            // A failed conversion does not erase the quote's identity or age.
+            .chain(
+                unconverted_dates
+                    .iter()
+                    .map(|(id, name, date)| (id, name, *date)),
+            )
             .collect();
 
-        let oldest_date = trackable_valuations.iter().map(|v| v.valuation_date).min();
+        let oldest_date = trackable_valuations.iter().map(|(_, _, date)| *date).min();
 
         let stale_assets: Vec<StaleAssetInfo> = trackable_valuations
             .iter()
-            .filter_map(|v| {
-                let days_stale = (reference_date - v.valuation_date).num_days();
+            .filter_map(|(id, name, date)| {
+                let days_stale = (reference_date - *date).num_days();
                 if days_stale > STALENESS_THRESHOLD_DAYS {
                     Some(StaleAssetInfo {
-                        asset_id: v.asset_id.clone(),
-                        name: v.name.clone(),
-                        valuation_date: v.valuation_date,
+                        asset_id: (*id).clone(),
+                        name: (*name).clone(),
+                        valuation_date: *date,
                         days_stale,
                     })
                 } else {
@@ -449,17 +477,48 @@ impl NetWorthService {
 
 #[async_trait]
 impl NetWorthServiceTrait for NetWorthService {
+    /// Net worth on a date reads stored valuations and every asset's quote
+    /// history, so it runs off the async workers, as the history does.
     async fn get_net_worth(&self, date: NaiveDate) -> Result<NetWorthResponse> {
         let base_currency = self
             .base_currency
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let service = self.clone();
+        blocking(move || service.calculate_net_worth(date, base_currency)).await
+    }
 
+    /// The history reads every account's stored valuations over the range, so
+    /// it runs off the async workers. The base currency and timezone are each
+    /// read once here, so the calculation uses the same values throughout.
+    async fn get_net_worth_history(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<Vec<NetWorthHistoryPoint>> {
+        let base_currency = self
+            .base_currency
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let timezone = self.timezone();
+        let service = self.clone();
+        blocking(move || service.calculate_history(start_date, end_date, base_currency, timezone))
+            .await
+    }
+}
+
+impl NetWorthService {
+    fn calculate_net_worth(
+        &self,
+        date: NaiveDate,
+        base_currency: String,
+    ) -> Result<NetWorthResponse> {
         debug!("Calculating net worth as of {} in {}", date, base_currency);
 
         // Get all non-archived accounts (includes closed accounts for historical net worth)
-        let accounts = self.account_repository.list(None, Some(false), None)?;
+        let accounts = self.net_worth_accounts()?;
 
         // Get account IDs
         let account_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
@@ -483,6 +542,9 @@ impl NetWorthServiceTrait for NetWorthService {
             .collect();
 
         let mut valuations: Vec<ValuationInfo> = Vec::new();
+        let mut value_status = ValuationStatus::Complete;
+        let mut missing_fx = Vec::new();
+        let mut unconverted_dates = Vec::new();
 
         // Process each account's snapshot
         for (account_id, snapshot) in &snapshots {
@@ -503,6 +565,15 @@ impl NetWorthServiceTrait for NetWorthService {
             };
 
             if let Some(account_valuation) = stored_account_valuation {
+                value_status = value_status.combine(account_valuation.value_status);
+                if account_valuation.fx_rate_to_base.is_zero() && account.currency != base_currency
+                {
+                    missing_fx.push(FxConversionIssue {
+                        item_id: account.id.clone(),
+                        from_currency: account.currency.clone(),
+                        to_currency: base_currency.clone(),
+                    });
+                }
                 if !account_valuation.investment_market_value_base.is_zero() {
                     valuations.push(ValuationInfo {
                         asset_id: format!("INVESTMENTS:{}", account.id),
@@ -521,7 +592,21 @@ impl NetWorthServiceTrait for NetWorthService {
                 let cash_base = account_valuation
                     .cash_balance_base
                     .round_dp(DECIMAL_PRECISION);
-                if !cash_base.is_zero() {
+                // Cash below zero is money borrowed against the account, unless the day's
+                // valuation is unavailable: the engine then leaves out cash it could not
+                // convert, so the sign of what remains is not confirmed.
+                if cash_base < Decimal::ZERO
+                    && account_valuation.value_status != ValuationStatus::Unavailable
+                {
+                    valuations.push(ValuationInfo {
+                        asset_id: format!("{BORROWING_KEY_PREFIX}{}", account.id),
+                        name: Some(account.name.clone()),
+                        market_value_base: cash_base.abs(),
+                        valuation_date: account_valuation.valuation_date,
+                        category: AssetCategory::Liability,
+                        is_cash_like: true,
+                    });
+                } else if !cash_base.is_zero() {
                     valuations.push(ValuationInfo {
                         asset_id: format!("CASH:{}", account.id),
                         name: Some(account.name.clone()),
@@ -533,6 +618,7 @@ impl NetWorthServiceTrait for NetWorthService {
                 }
             }
 
+            let account_issues_before = missing_fx.len();
             // Process positions (securities, alternative assets)
             if is_liability_account {
                 if !snapshot.positions.is_empty() {
@@ -615,10 +701,20 @@ impl NetWorthServiceTrait for NetWorthService {
                         Ok(v) => v,
                         Err(e) => {
                             warn!(
-                                "Failed to calculate market value for {}: {}. Using local value.",
+                                "Failed to calculate market value for {}: {}. Value unavailable.",
                                 asset_id, e
                             );
-                            position.quantity * price * position.contract_multiplier
+                            unconverted_dates.push((
+                                asset_id.clone(),
+                                asset_name.clone(),
+                                valuation_date,
+                            ));
+                            missing_fx.push(FxConversionIssue {
+                                item_id: asset_id.clone(),
+                                from_currency: normalized_currency.to_string(),
+                                to_currency: base_currency.clone(),
+                            });
+                            continue;
                         }
                     };
 
@@ -636,6 +732,7 @@ impl NetWorthServiceTrait for NetWorthService {
             if is_liability_account {
                 // Rounded before the sign checks so residual dust does not emit a
                 // phantom $0 liability (or cash) row for the account.
+                let issues_before = missing_fx.len();
                 let cash_base_total = snapshot
                     .cash_balances
                     .iter()
@@ -643,16 +740,24 @@ impl NetWorthServiceTrait for NetWorthService {
                         if amount.is_zero() {
                             acc
                         } else {
-                            acc + self.convert_cash_balance_to_base(
-                                amount,
-                                currency,
-                                &base_currency,
-                                date,
-                            )
+                            acc + self
+                                .convert_value_to_base(
+                                    amount,
+                                    currency,
+                                    &base_currency,
+                                    date,
+                                    &format!("{CREDIT_CARD_KEY_PREFIX}{}", account.id),
+                                    &mut missing_fx,
+                                )
+                                .unwrap_or_default()
                         }
                     })
                     .round_dp(DECIMAL_PRECISION);
 
+                // A partial conversion cannot establish the net sign of a card.
+                if missing_fx.len() != issues_before {
+                    continue;
+                }
                 if cash_base_total < Decimal::ZERO {
                     valuations.push(ValuationInfo {
                         asset_id: format!("{CREDIT_CARD_KEY_PREFIX}{}", account.id),
@@ -679,37 +784,58 @@ impl NetWorthServiceTrait for NetWorthService {
             if stored_account_valuation.is_some() {
                 continue;
             }
+            let mut cash_rows: Vec<(&String, Decimal)> = Vec::new();
             for (currency, &amount) in &snapshot.cash_balances {
                 if amount.is_zero() {
                     continue;
                 }
+                if let Some(cash_base) = self.convert_value_to_base(
+                    amount,
+                    currency,
+                    &base_currency,
+                    date,
+                    &format!("CASH:{}:{}", account.id, currency),
+                    &mut missing_fx,
+                ) {
+                    cash_rows.push((currency, cash_base));
+                }
+            }
 
-                let cash_base = self
-                    .convert_cash_balance_to_base(amount, currency, &base_currency, date)
-                    .round_dp(DECIMAL_PRECISION);
+            // One row per account, keyed like the history. As for a card, an account with a
+            // missing rate does not establish the sign of its net cash.
+            let cash_total = cash_rows
+                .iter()
+                .map(|(_, value)| *value)
+                .sum::<Decimal>()
+                .round_dp(DECIMAL_PRECISION);
+            if cash_total < Decimal::ZERO && missing_fx.len() == account_issues_before {
+                valuations.push(ValuationInfo {
+                    asset_id: format!("{BORROWING_KEY_PREFIX}{}", account.id),
+                    name: Some(account.name.clone()),
+                    market_value_base: cash_total.abs(),
+                    valuation_date: snapshot.snapshot_date,
+                    category: AssetCategory::Liability,
+                    is_cash_like: true,
+                });
+                continue;
+            }
 
+            // Name by account (with currency suffix) so the Cash drill-down
+            // lists each account distinctly instead of repeating "Cash (USD)".
+            for (currency, cash_base) in cash_rows {
+                let cash_base = cash_base.round_dp(DECIMAL_PRECISION);
                 // Long-closed accounts keep residual balances around 1e-15 that
                 // are non-zero yet round to nothing; skip them so the Cash
                 // drill-down does not fill up with $0 rows.
                 if cash_base.is_zero() {
                     continue;
                 }
-
-                // Name by account (with currency suffix) so the Cash drill-down
-                // lists each account distinctly instead of repeating "Cash (USD)".
-                let (asset_id, name, market_value_base, category) = (
-                    format!("CASH:{}:{}", account.id, currency),
-                    Some(format!("{} ({})", account.name, currency)),
-                    cash_base,
-                    AssetCategory::Cash,
-                );
-
                 valuations.push(ValuationInfo {
-                    asset_id,
-                    name,
-                    market_value_base,
+                    asset_id: format!("CASH:{}:{}", account.id, currency),
+                    name: Some(format!("{} ({})", account.name, currency)),
+                    market_value_base: cash_base,
                     valuation_date: snapshot.snapshot_date,
-                    category,
+                    category: AssetCategory::Cash,
                     is_cash_like: true,
                 });
             }
@@ -734,7 +860,9 @@ impl NetWorthServiceTrait for NetWorthService {
         for asset in alternative_assets {
             // Skip if this asset was already processed via a snapshot position
             // (in case there's overlap)
-            if valuations.iter().any(|v| v.asset_id == asset.id) {
+            if valuations.iter().any(|v| v.asset_id == asset.id)
+                || unconverted_dates.iter().any(|(id, _, _)| id == &asset.id)
+            {
                 continue;
             }
 
@@ -794,10 +922,24 @@ impl NetWorthServiceTrait for NetWorthService {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(
-                        "Failed to convert alternative asset {} value to base currency: {}. Using local value.",
+                        "Failed to convert alternative asset {} value to base currency: {}. Value unavailable.",
                         asset.id, e
                     );
-                    price
+                    unconverted_dates.push((
+                        asset.id.clone(),
+                        asset
+                            .name
+                            .clone()
+                            .filter(|name| !name.is_empty())
+                            .or_else(|| asset.display_code.clone()),
+                        valuation_date,
+                    ));
+                    missing_fx.push(FxConversionIssue {
+                        item_id: asset.id.clone(),
+                        from_currency: normalized_currency.to_string(),
+                        to_currency: base_currency.clone(),
+                    });
+                    continue;
                 }
             };
 
@@ -820,20 +962,28 @@ impl NetWorthServiceTrait for NetWorthService {
         // Build assets and liabilities sections
         let assets = Self::build_assets_section(&valuations);
         let mut liabilities = Self::build_liabilities_section(&valuations);
-        self.date_credit_card_first_balances(&mut liabilities)?;
+        self.date_first_balances(&mut liabilities)?;
 
         // Calculate net worth
         let net_worth = assets.total - liabilities.total;
 
         // Calculate staleness
-        let (oldest_valuation_date, stale_assets) = Self::calculate_staleness(&valuations, date);
+        let (oldest_valuation_date, stale_assets) =
+            Self::calculate_staleness(&valuations, &unconverted_dates, date);
 
         debug!(
             "Net worth calculation complete: assets={}, liabilities={}, net_worth={}",
             assets.total, liabilities.total, net_worth
         );
 
+        missing_fx.sort();
+        missing_fx.dedup();
+        if !missing_fx.is_empty() {
+            value_status = ValuationStatus::Unavailable;
+        }
         Ok(NetWorthResponse {
+            value_status,
+            missing_fx,
             date,
             assets,
             liabilities,
@@ -844,27 +994,6 @@ impl NetWorthServiceTrait for NetWorthService {
         })
     }
 
-    /// The history reads every account's stored valuations over the range, so
-    /// it runs off the async workers. The base currency and timezone are each
-    /// read once here, so the calculation uses the same values throughout.
-    async fn get_net_worth_history(
-        &self,
-        start_date: NaiveDate,
-        end_date: NaiveDate,
-    ) -> Result<Vec<NetWorthHistoryPoint>> {
-        let base_currency = self
-            .base_currency
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let timezone = self.timezone();
-        let service = self.clone();
-        blocking(move || service.calculate_history(start_date, end_date, base_currency, timezone))
-            .await
-    }
-}
-
-impl NetWorthService {
     fn calculate_history(
         &self,
         start_date: NaiveDate,
@@ -882,16 +1011,19 @@ impl NetWorthService {
         // =====================================================================
         #[derive(Clone)]
         struct PortfolioState {
+            status: ValuationStatus,
             value: Decimal,
             net_contribution: Decimal,
             // Category split for breakdown: cash balances vs investment market value.
             // Mirrors the point-in-time path (cash -> Cash, positions -> Investments).
             cash: Decimal,
             investments: Decimal,
+            // Money borrowed per account (cash below zero), as a positive amount owed.
+            borrowing: BTreeMap<String, Decimal>,
         }
 
         let mut portfolio_by_date: BTreeMap<NaiveDate, PortfolioState> = BTreeMap::new();
-        let accounts = self.account_repository.list(None, Some(false), None)?;
+        let accounts = self.net_worth_accounts()?;
         for account in accounts {
             // Liability accounts (e.g. credit cards) are tracked separately as
             // liabilities/cash assets below; excluding them here avoids double-counting.
@@ -907,14 +1039,25 @@ impl NetWorthService {
                 let entry = portfolio_by_date
                     .entry(val.valuation_date)
                     .or_insert_with(|| PortfolioState {
+                        status: ValuationStatus::Complete,
                         value: Decimal::ZERO,
                         net_contribution: Decimal::ZERO,
                         cash: Decimal::ZERO,
                         investments: Decimal::ZERO,
+                        borrowing: BTreeMap::new(),
                     });
+                entry.status = entry.status.combine(val.value_status);
                 entry.value += val.total_value_base;
                 entry.net_contribution += val.net_contribution_base;
-                entry.cash += val.cash_balance_base;
+                // Cash below zero is a liability, as in the point-in-time breakdown.
+                let cash = val.cash_balance_base.round_dp(DECIMAL_PRECISION);
+                // An unavailable day may be missing cash it could not convert, so its
+                // sign is not confirmed: borrowing only on days valued in full.
+                if cash < Decimal::ZERO && val.value_status != ValuationStatus::Unavailable {
+                    entry.borrowing.insert(account.id.clone(), cash.abs());
+                } else {
+                    entry.cash += cash;
+                }
                 entry.investments += val.investment_market_value_base;
             }
         }
@@ -944,10 +1087,6 @@ impl NetWorthService {
             .collect();
 
         // Build currency lookup for FX conversion
-        let asset_currency_map: HashMap<String, String> = alternative_assets
-            .iter()
-            .map(|a| (a.id.clone(), a.quote_ccy.clone()))
-            .collect();
 
         // =====================================================================
         // 3. Load quotes for alternative assets
@@ -990,28 +1129,16 @@ impl NetWorthService {
             }
         }
 
-        // Organize quotes by date -> asset_id -> value (converted to base currency)
-        let mut quotes_by_date: BTreeMap<NaiveDate, HashMap<String, Decimal>> = BTreeMap::new();
+        // Keep native values for forward fill. Every emitted day uses its own FX;
+        // a failed conversion must not freeze a previously converted value.
+        let mut quotes_by_date: BTreeMap<NaiveDate, HashMap<String, (Decimal, String)>> =
+            BTreeMap::new();
         for quote in &quotes_vec {
-            let date = quote.timestamp.date_naive();
-            let asset_currency = asset_currency_map
-                .get(&quote.asset_id)
-                .cloned()
-                .unwrap_or_else(|| base_currency.clone());
-
-            // Convert to base currency
-            let value_base = if asset_currency == base_currency {
-                quote.close
-            } else {
-                self.fx_service
-                    .convert_currency_for_date(quote.close, &asset_currency, &base_currency, date)
-                    .unwrap_or(quote.close)
-            };
-
+            let (price, currency) = normalize_amount(quote.close, &quote.currency);
             quotes_by_date
-                .entry(date)
+                .entry(quote.timestamp.date_naive())
                 .or_default()
-                .insert(quote.asset_id.clone(), value_base);
+                .insert(quote.asset_id.clone(), (price, currency.to_string()));
         }
 
         // Only loans without any recorded balances use an unconfirmed principal.
@@ -1035,7 +1162,7 @@ impl NetWorthService {
         // =====================================================================
         // 4. Get initial values for forward-fill (quotes before the first emitted point)
         // =====================================================================
-        let mut initial_asset_values: HashMap<String, Decimal> = HashMap::new();
+        let mut initial_asset_values: HashMap<String, (Decimal, String)> = HashMap::new();
 
         for asset in &alternative_assets {
             if let Some((price, quote_currency, _)) =
@@ -1043,26 +1170,17 @@ impl NetWorthService {
             {
                 let (normalized_price, normalized_currency) =
                     normalize_amount(price, &quote_currency);
-                let value_base = if normalized_currency == base_currency {
-                    normalized_price
-                } else {
-                    self.fx_service
-                        .convert_currency_for_date(
-                            normalized_price,
-                            normalized_currency,
-                            &base_currency,
-                            history_seed_date,
-                        )
-                        .unwrap_or(normalized_price)
-                };
-                initial_asset_values.insert(asset.id.clone(), value_base);
+                initial_asset_values.insert(
+                    asset.id.clone(),
+                    (normalized_price, normalized_currency.to_string()),
+                );
             }
         }
 
         // =====================================================================
         // 5. Load credit card liability valuations
         // =====================================================================
-        let accounts = self.account_repository.list(None, Some(false), None)?;
+        let accounts = self.net_worth_accounts()?;
         let credit_card_account_ids: Vec<String> = accounts
             .iter()
             .filter(|account| is_liability_account_type(&account.account_type))
@@ -1076,6 +1194,9 @@ impl NetWorthService {
         let mut credit_card_liabilities_by_date: BTreeMap<NaiveDate, HashMap<String, Decimal>> =
             BTreeMap::new();
 
+        let mut card_statuses_by_date: BTreeMap<NaiveDate, HashMap<String, ValuationStatus>> =
+            BTreeMap::new();
+        let mut current_card_statuses = HashMap::new();
         for account_id in &credit_card_account_ids {
             if let Some(initial_valuation) = self
                 .valuation_repository
@@ -1083,6 +1204,7 @@ impl NetWorthService {
                 .into_iter()
                 .max_by_key(|valuation| valuation.valuation_date)
             {
+                current_card_statuses.insert(account_id.clone(), initial_valuation.value_status);
                 initial_credit_card_assets.insert(
                     account_id.clone(),
                     Self::credit_card_asset_value(&initial_valuation),
@@ -1098,6 +1220,10 @@ impl NetWorthService {
                 Some(start_date),
                 Some(end_date),
             )? {
+                card_statuses_by_date
+                    .entry(valuation.valuation_date)
+                    .or_default()
+                    .insert(account_id.clone(), valuation.value_status);
                 credit_card_assets_by_date
                     .entry(valuation.valuation_date)
                     .or_default()
@@ -1189,10 +1315,12 @@ impl NetWorthService {
 
         // Current state for forward-fill
         let mut current_portfolio = PortfolioState {
+            status: ValuationStatus::Complete,
             value: Decimal::ZERO,
             net_contribution: Decimal::ZERO,
             cash: Decimal::ZERO,
             investments: Decimal::ZERO,
+            borrowing: BTreeMap::new(),
         };
         let mut portfolio_initialized = false;
 
@@ -1201,6 +1329,10 @@ impl NetWorthService {
         let mut current_credit_card_liabilities = initial_credit_card_liabilities.clone();
 
         let mut history: Vec<NetWorthHistoryPoint> = Vec::new();
+        // Nearest-date FX routing is date-independent. Reuse confirmed misses
+        // across items and days, but retry other errors and all pairs next request.
+        // For cached pairs, newly added rates take effect on the next request.
+        let mut missing_rate_pairs = HashSet::new();
 
         for date in all_dates {
             // Update portfolio state if we have data for this date
@@ -1212,10 +1344,14 @@ impl NetWorthService {
             // Update alternative asset values if we have quotes for this date
             if let Some(quotes_on_date) = quotes_by_date.get(&date) {
                 for (symbol, value) in quotes_on_date {
-                    current_asset_values.insert(symbol.clone(), *value);
+                    current_asset_values.insert(symbol.clone(), value.clone());
                 }
             }
 
+            if let Some(statuses) = card_statuses_by_date.get(&date) {
+                current_card_statuses
+                    .extend(statuses.iter().map(|(id, status)| (id.clone(), *status)));
+            }
             if let Some(liabilities_on_date) = credit_card_liabilities_by_date.get(&date) {
                 for (account_id, value) in liabilities_on_date {
                     current_credit_card_liabilities.insert(account_id.clone(), *value);
@@ -1244,36 +1380,67 @@ impl NetWorthService {
                     .map(|v| v.round_dp(2))
                 {
                     let (value, currency) = normalize_amount(value, &asset.quote_ccy);
-                    let converted = if currency == base_currency {
-                        value
-                    } else {
-                        self.fx_service
-                            .convert_currency_for_date(value, currency, &base_currency, date)
-                            .unwrap_or(value)
-                    };
-                    current_asset_values.insert(asset.id.clone(), converted);
+                    current_asset_values.insert(asset.id.clone(), (value, currency.to_string()));
                 }
             }
 
             for (asset, origin, principal) in &manual_principals {
                 if date >= *origin {
                     let (value, currency) = normalize_amount(*principal, &asset.quote_ccy);
-                    let converted = if currency == base_currency {
-                        value
-                    } else {
-                        self.fx_service
-                            .convert_currency_for_date(value, currency, &base_currency, date)
-                            .unwrap_or(value)
-                    };
-                    current_asset_values.insert(asset.id.clone(), converted);
+                    current_asset_values.insert(asset.id.clone(), (value, currency.to_string()));
                 }
             }
 
+            let mut missing_fx = Vec::new();
+            let mut converted_asset_values = HashMap::new();
+            for (id, (amount, currency)) in &current_asset_values {
+                let value = if amount.is_zero() || currency == &base_currency {
+                    Some(*amount)
+                } else {
+                    let pair = (currency.clone(), base_currency.clone());
+                    if missing_rate_pairs.contains(&pair) {
+                        None
+                    } else {
+                        match self.fx_service.convert_currency_for_date(
+                            *amount,
+                            currency,
+                            &base_currency,
+                            date,
+                        ) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                if matches!(error, Error::Fx(FxError::RateNotFound(_))) {
+                                    missing_rate_pairs.insert(pair);
+                                }
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(value) = value {
+                    converted_asset_values.insert(id.clone(), value);
+                } else {
+                    missing_fx.push(FxConversionIssue {
+                        item_id: id.clone(),
+                        from_currency: currency.clone(),
+                        to_currency: base_currency.clone(),
+                    });
+                }
+            }
+            let mut value_status = current_portfolio.status;
+            for status in current_card_statuses.values() {
+                value_status = value_status.combine(*status);
+            }
+            if !missing_fx.is_empty() {
+                value_status = ValuationStatus::Unavailable;
+            }
+            missing_fx.sort();
+            missing_fx.dedup();
             // Calculate totals
             let mut alt_assets_value = Decimal::ZERO;
             let mut liabilities_value = Decimal::ZERO;
 
-            for (symbol, value) in &current_asset_values {
+            for (symbol, value) in &converted_asset_values {
                 if liability_symbols.contains(symbol) {
                     liabilities_value += *value;
                 } else if asset_symbols.contains(symbol) {
@@ -1284,9 +1451,15 @@ impl NetWorthService {
             let credit_card_liabilities_value: Decimal =
                 current_credit_card_liabilities.values().sum();
             let credit_card_assets_value: Decimal = current_credit_card_assets.values().sum();
-            let total_assets =
-                current_portfolio.value + alt_assets_value + credit_card_assets_value;
-            let total_liabilities = liabilities_value + credit_card_liabilities_value;
+            // The portfolio's value already nets borrowing off; count it once as a
+            // liability and add it back to the assets, so net worth is unchanged.
+            let borrowing_value: Decimal = current_portfolio.borrowing.values().sum();
+            let total_assets = current_portfolio.value
+                + borrowing_value
+                + alt_assets_value
+                + credit_card_assets_value;
+            let total_liabilities =
+                liabilities_value + credit_card_liabilities_value + borrowing_value;
             let net_worth = total_assets - total_liabilities;
 
             // Build per-category / per-liability breakdown for this date. Asset
@@ -1307,7 +1480,7 @@ impl NetWorthService {
                     current_portfolio.investments,
                 );
             }
-            for (symbol, value) in &current_asset_values {
+            for (symbol, value) in &converted_asset_values {
                 if asset_symbols.contains(symbol) {
                     if let Some(category) = alt_category_map.get(symbol) {
                         *breakdown
@@ -1323,11 +1496,16 @@ impl NetWorthService {
                     breakdown.insert(format!("{CREDIT_CARD_KEY_PREFIX}{}", account_id), *value);
                 }
             }
+            for (account_id, value) in &current_portfolio.borrowing {
+                breakdown.insert(format!("{BORROWING_KEY_PREFIX}{}", account_id), *value);
+            }
             for value in breakdown.values_mut() {
                 *value = value.round_dp(DECIMAL_PRECISION);
             }
 
             history.push(NetWorthHistoryPoint {
+                value_status,
+                missing_fx,
                 date,
                 portfolio_value: current_portfolio.value.round_dp(DECIMAL_PRECISION),
                 alternative_assets_value: alt_assets_value.round_dp(DECIMAL_PRECISION),

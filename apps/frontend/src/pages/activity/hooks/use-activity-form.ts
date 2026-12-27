@@ -3,9 +3,11 @@ import { isActivityEditCancelled } from "@/features/spending/components/activity
 import { getTransferPairForActivity, logger } from "@/adapters";
 import { buildAssetResolutionInput } from "@/lib/asset-resolution-input";
 import { ACTIVITY_SUBTYPES, ActivityStatus, ActivityType } from "@/lib/constants";
+import { isCashSymbol } from "@/lib/activity-utils";
 import { generateId } from "@/lib/id";
 import type { ActivityCreate, ActivityDetails, ActivityUpdate } from "@/lib/types";
 import { useCallback, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { AccountSelectOption } from "../components/forms/fields";
 import type { NewActivityFormValues } from "../components/forms/schemas";
@@ -14,9 +16,17 @@ import type { AdjustmentFormValues } from "../components/forms/adjustment-form";
 import type { ConversionFormValues } from "../components/forms/conversion-form";
 import {
   ACTIVITY_FORM_CONFIG,
+  hasActivityForm,
   type ActivityFormValues,
   type PickerActivityType,
 } from "../config/activity-form-config";
+import { isPureCashActivity, mapActivityTypeToPicker } from "../utils/activity-form-utils";
+import {
+  activityForTypeChange,
+  chargesDroppedByTypeChange,
+  opensAsSecuritiesTransfer,
+  transferDirectionAfterTypeChange,
+} from "../utils/type-change";
 import { useActivityMutations } from "./use-activity-mutations";
 import { conversionFirstDate, isLeavingConversionRow } from "../utils/conversion-counterpart";
 
@@ -132,6 +142,8 @@ export interface UseActivityFormParams {
   accounts: AccountSelectOption[];
   activity?: Partial<ActivityDetails>;
   selectedType: PickerActivityType | undefined;
+  /** The user picked the type in "Change type", even if it's the one shown. */
+  typeChosen?: boolean;
   onSuccess?: () => void;
 }
 
@@ -158,8 +170,10 @@ export function useActivityForm({
   accounts,
   activity,
   selectedType,
+  typeChosen = false,
   onSuccess,
 }: UseActivityFormParams): UseActivityFormReturn {
+  const { t } = useTranslation();
   const {
     addActivityMutation,
     updateActivityMutation,
@@ -185,16 +199,105 @@ export function useActivityForm({
   // Get config for selected type (undefined if no type selected)
   const config = selectedType ? ACTIVITY_FORM_CONFIG[selectedType] : undefined;
 
+  // The user swapped an already-editable stored type for another one ("Change
+  // type"). A row stored without an editor (UNKNOWN) being classified for the
+  // first time is not a change of type, so it keeps the plain edit behaviour.
+  const storedPickerType = mapActivityTypeToPicker(activity?.activityType);
+  const typeChanged =
+    isEditing &&
+    !!selectedType &&
+    hasActivityForm(storedPickerType) &&
+    storedPickerType !== selectedType;
+  // A chosen type replaces a legacy override even when it equals the stored
+  // type, which a plain edit could also send.
+  const retype = typeChanged || (isEditing && typeChosen && !!selectedType);
+
   // Compute default values only for selected type (lazy evaluation)
   const defaultValues = useMemo(() => {
     if (!config) return undefined;
-    return config.getDefaults(activity, accounts);
-  }, [config, activity, accounts]);
+    const defaults = config.getDefaults(
+      typeChanged && selectedType ? activityForTypeChange(activity, selectedType) : activity,
+      accounts,
+    );
+    if (typeChanged && selectedType === "TRANSFER") {
+      // A non-transfer row cannot become one leg of an internal transfer by
+      // editing it: the other leg does not exist. Open it as an external
+      // transfer on its own account; pairing is a separate "Link transfer" step.
+      // A trade opens as a transfer of its shares, which saving would drop otherwise.
+      const securities = opensAsSecuritiesTransfer(activity);
+      return {
+        ...defaults,
+        isExternal: true,
+        direction: transferDirectionAfterTypeChange(activity?.activityType),
+        accountId: activity?.accountId ?? "",
+        fromAccountId: "",
+        toAccountId: "",
+        ...(securities && {
+          transferMode: "securities",
+          assetId: activity?.assetSymbol ?? activity?.assetId ?? null,
+          // The stored asset's kind and quote currency, so the save resolves to
+          // that asset (a bond stays a bond) rather than one inferred from the symbol.
+          existingAssetId: activity?.assetId ?? undefined,
+          symbolInstrumentType: activity?.instrumentType ?? undefined,
+          symbolQuoteCcy: activity?.assetQuoteCcy ?? activity?.currency ?? undefined,
+          quantity: activity?.quantity == null ? null : Math.abs(Number(activity.quantity)),
+          unitPrice: activity?.unitPrice == null ? null : Math.abs(Number(activity.unitPrice)),
+        }),
+      } as Partial<ActivityFormValues>;
+    }
+    return defaults;
+  }, [config, activity, accounts, typeChanged, selectedType]);
 
   // Single submit handler that uses config transform
   const handleSubmit = useCallback(
     async (formData: ActivityFormValues) => {
       if (!config) return;
+
+      // The other leg of the edited row's linked transfer pair, if it has one.
+      const linkedCounterpartId = async (
+        linked: Partial<ActivityDetails> & { id: string },
+      ): Promise<string | undefined> => {
+        if (!linked.sourceGroupId) return undefined;
+        // Read at save time, even when the row carries its counterpart's id:
+        // it is the pair the user saw only if it still has the group the row
+        // was opened with (a re-link gets a new one, possibly of the same two
+        // legs). Otherwise no unlink is sent and the save is refused while the
+        // row is still linked.
+        let transferOutId: string | undefined;
+        let transferInId: string | undefined;
+        try {
+          const pair = await getTransferPairForActivity(linked.id);
+          if (pair && pair.transferOut.sourceGroupId === linked.sourceGroupId) {
+            transferOutId = pair.transferOut.id;
+            transferInId = pair.transferIn.id;
+          }
+        } catch {
+          // Invalid/orphan groups are cleared by the single-row update that follows.
+        }
+        if (!transferOutId || !transferInId) return undefined;
+        return linked.id === transferOutId ? transferInId : transferOutId;
+      };
+
+      // A type change to one without an asset must detach the stored asset
+      // explicitly: the update keeps it unless told otherwise. Cash placeholders
+      // are not assets. A cash type whose form takes an optional asset (INTEREST)
+      // keeps the one the user picked.
+      const submitsAsset = !!(formData as { symbol?: string | null }).symbol?.trim();
+      // A stored fee or tax the new form doesn't show is cleared, not kept out
+      // of sight; the sheet says so before saving.
+      const clearHiddenCharges = (data: NewActivityFormValues) => {
+        if (!typeChanged || !selectedType) return;
+        for (const charge of chargesDroppedByTypeChange(activity, selectedType)) {
+          (data as Record<string, unknown>)[charge.kind] = 0;
+        }
+      };
+      const dropsStoredAsset =
+        typeChanged &&
+        !!activity?.assetId &&
+        !isCashSymbol(activity.assetId) &&
+        ((isPureCashActivity(config.activityType) && !submitsAsset) ||
+          (selectedType === "TRANSFER" &&
+            (formData as TransferFormValues).transferMode !== "securities"));
 
       try {
         // A conversion saves its two rows together, created or edited.
@@ -202,6 +305,7 @@ export function useActivityForm({
           const data = formData as ConversionFormValues;
           const account = accounts.find((a) => a.value === data.accountId);
           const { leaving, arriving } = conversionRows(data, account?.currency);
+          const description = data.description;
           if (isEditing && activity?.id) {
             const editsLeaving = isLeavingConversionRow(activity);
             const leavingId = editsLeaving ? activity.id : activity.counterpartActivityId;
@@ -222,8 +326,19 @@ export function useActivityForm({
               : [activity.counterpartDate, activity.date];
             const result = await saveActivitiesMutation.mutateAsync({
               updates: [
-                { ...leaving, id: leavingId, ...ownTime(leavingTime) } as ActivityUpdate,
-                { ...arriving, id: arrivingId, ...ownTime(arrivingTime) } as ActivityUpdate,
+                {
+                  ...leaving,
+                  // Only the row the form opened on: the other keeps its own text.
+                  ...(editsLeaving && { description }),
+                  id: leavingId,
+                  ...ownTime(leavingTime),
+                } as ActivityUpdate,
+                {
+                  ...arriving,
+                  ...(!editsLeaving && { description }),
+                  id: arrivingId,
+                  ...ownTime(arrivingTime),
+                } as ActivityUpdate,
               ],
             });
             // The bulk save closes the sheet after a create; an edit closes it here.
@@ -233,8 +348,8 @@ export function useActivityForm({
           const sourceGroupId = generateId("wf-conversion");
           await saveActivitiesMutation.mutateAsync({
             creates: [
-              { ...leaving, sourceGroupId } as ActivityCreate,
-              { ...arriving, sourceGroupId } as ActivityCreate,
+              { ...leaving, description, sourceGroupId } as ActivityCreate,
+              { ...arriving, description, sourceGroupId } as ActivityCreate,
             ],
           });
           return;
@@ -243,6 +358,10 @@ export function useActivityForm({
         // Handle internal transfers specially - need to create two activities
         if (selectedType === "TRANSFER") {
           const transferData = formData as TransferFormValues;
+
+          if (typeChanged && !transferData.isExternal) {
+            throw new Error(t("activity:type_change_to_transfer_hint"));
+          }
 
           // Internal transfer: update or create both legs
           if (!transferData.isExternal && transferData.fromAccountId && transferData.toAccountId) {
@@ -286,6 +405,7 @@ export function useActivityForm({
                 sourceCurrency,
                 destinationCurrency,
                 notes: transferData.comment ?? null,
+                description: transferData.description,
                 transferMode: "cash",
               });
               return;
@@ -303,6 +423,7 @@ export function useActivityForm({
               symbolQuoteCcy,
               symbolInstrumentType,
               assetMetadata,
+              description,
               ...sharedFields
             } = formPayload as {
               assetId?: string;
@@ -312,6 +433,7 @@ export function useActivityForm({
               quoteMode?: string;
               symbolQuoteCcy?: string;
               symbolInstrumentType?: string;
+              description?: string;
               assetMetadata?: {
                 name?: string;
                 kind?: string;
@@ -346,6 +468,8 @@ export function useActivityForm({
 
               const transferOutActivity: ActivityUpdate = {
                 ...sharedFields,
+                // Only the leg the form opened on: the other keeps its own text.
+                ...(activity?.id === transferOutId && { description }),
                 id: transferOutId,
                 accountId: transferData.fromAccountId,
                 activityType: ActivityType.TRANSFER_OUT,
@@ -355,6 +479,7 @@ export function useActivityForm({
 
               const transferInActivity: ActivityUpdate = {
                 ...sharedFields,
+                ...(activity?.id === transferInId && { description }),
                 id: transferInId,
                 accountId: transferData.toAccountId,
                 activityType: ActivityType.TRANSFER_IN,
@@ -374,6 +499,7 @@ export function useActivityForm({
             // Create TRANSFER_OUT on source account (no fxRate - activity currency = account currency)
             const transferOutActivity: ActivityCreate = {
               ...sharedFields,
+              description,
               accountId: transferData.fromAccountId,
               activityType: ActivityType.TRANSFER_OUT,
               currency: fromAccount?.currency,
@@ -384,6 +510,7 @@ export function useActivityForm({
             // Create TRANSFER_IN on destination account (fxRate applies if currencies differ)
             const transferInActivity: ActivityCreate = {
               ...sharedFields,
+              description,
               accountId: transferData.toAccountId,
               activityType: ActivityType.TRANSFER_IN,
               currency: toAccount?.currency,
@@ -409,6 +536,7 @@ export function useActivityForm({
             ...basePayload,
             activityType,
           } as NewActivityFormValues;
+          clearHiddenCharges(submitData);
 
           if (!submitData.currency?.trim() && account?.currency) {
             submitData.currency = account.currency;
@@ -435,13 +563,20 @@ export function useActivityForm({
                 : undefined;
             await updateActivityMutation.mutateAsync({
               id: activity.id,
-              currentAssetId: activity.assetId,
+              currentAssetId: dropsStoredAsset ? undefined : activity.assetId,
+              clearAsset: dropsStoredAsset,
               unlinkTransferPairId,
+              // As in the standard save: the pair must still be the one opened.
+              unlinkTransferGroupId: unlinkTransferPairId ? activity.sourceGroupId : undefined,
+              retype,
               ...submitData,
             } as NewActivityFormValues & {
               id: string;
               currentAssetId?: string;
+              clearAsset?: boolean;
               unlinkTransferPairId?: string;
+              unlinkTransferGroupId?: string;
+              retype?: boolean;
             });
           } else {
             await addActivityMutation.mutateAsync(submitData);
@@ -460,6 +595,7 @@ export function useActivityForm({
           ...basePayload,
           activityType: config.activityType as NewActivityFormValues["activityType"],
         } as NewActivityFormValues;
+        clearHiddenCharges(submitData);
 
         if (!submitData.currency?.trim() && account?.currency) {
           submitData.currency = account.currency;
@@ -476,25 +612,49 @@ export function useActivityForm({
         }
 
         if (isEditing && activity?.id) {
-          const currentAssetId =
+          // Leaving a transfer type while still linked: the same save unlinks
+          // the pair, so the other leg is not left pointing at a row that is no
+          // longer a transfer, and a refused or cancelled save leaves the pair
+          // linked. The other leg stays as an external transfer.
+          const leavesTransfer =
+            typeChanged &&
+            (activity.activityType === ActivityType.TRANSFER_IN ||
+              activity.activityType === ActivityType.TRANSFER_OUT);
+          const unlinkTransferPairId = leavesTransfer
+            ? await linkedCounterpartId({ ...activity, id: activity.id })
+            : undefined;
+          if (leavesTransfer) {
+            // A stored external-transfer flag means something only to transfers
+            // and CREDIT (where it makes the row an external flow), so it must
+            // not follow the row into its new type. The backend merges metadata
+            // patches by top-level key, so an empty `flow` overwrites it.
+            (submitData as { metadata?: Record<string, unknown> }).metadata = {
+              ...(submitData as { metadata?: Record<string, unknown> }).metadata,
+              flow: {},
+            };
+          }
+          const adjustmentCash =
             selectedType === ActivityType.ADJUSTMENT &&
-            (formData as AdjustmentFormValues).adjustmentMode === "cash"
-              ? undefined
-              : activity.assetId;
-          const clearAsset = Boolean(
-            activity.assetId &&
-            selectedType === ActivityType.ADJUSTMENT &&
-            (formData as AdjustmentFormValues).adjustmentMode === "cash",
-          );
+            (formData as AdjustmentFormValues).adjustmentMode === "cash";
+          const currentAssetId = adjustmentCash || dropsStoredAsset ? undefined : activity.assetId;
+          const clearAsset = Boolean(activity.assetId && (adjustmentCash || dropsStoredAsset));
           await updateActivityMutation.mutateAsync({
             id: activity.id,
             currentAssetId,
             clearAsset,
+            unlinkTransferPairId,
+            // The backend unlinks only if the pair still has this group when
+            // it writes, not just when the counterpart was looked up.
+            unlinkTransferGroupId: unlinkTransferPairId ? activity.sourceGroupId : undefined,
+            retype,
             ...submitData,
           } as NewActivityFormValues & {
             id: string;
             currentAssetId?: string;
             clearAsset?: boolean;
+            unlinkTransferPairId?: string;
+            unlinkTransferGroupId?: string;
+            retype?: boolean;
           });
         } else {
           await addActivityMutation.mutateAsync(submitData);
@@ -503,7 +663,8 @@ export function useActivityForm({
         if (isActivityEditCancelled(err)) return;
         const message = extractErrorMessage(err);
         toast.error(i18n.t("activity:mobile_form.save_failed"), { description: message });
-        logger.error(`Activity Form Submit Error: ${JSON.stringify({ error: err, formData })}`);
+        // The form values are the user's financial data; keep them out of the log.
+        logger.error(`Activity Form Submit Error (${selectedType}): ${message}`);
       }
     },
     [
@@ -512,6 +673,9 @@ export function useActivityForm({
       isEditing,
       activity,
       selectedType,
+      typeChanged,
+      retype,
+      t,
       addActivityMutation,
       updateActivityMutation,
       saveActivitiesMutation,

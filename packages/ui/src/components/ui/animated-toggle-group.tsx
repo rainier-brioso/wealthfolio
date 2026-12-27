@@ -32,15 +32,19 @@ const animatedToggleVariants = cva("relative inline-flex items-center scrollbar-
   },
 });
 
+// `will-change-transform` gives each label its own layer: inside two nested
+// scrolling boxes (the settings pages), iOS WebKit otherwise paints the labels
+// under the thumb while it slides, whatever their z-index.
 const animatedToggleItemVariants = cva(
-  "relative z-10 flex-shrink-0 font-medium transition-colors cursor-pointer touch-manipulation select-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+  "relative z-10 will-change-transform flex-shrink-0 font-medium transition-colors cursor-pointer touch-manipulation select-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
   {
     variants: {
       size: {
         default: "h-8 px-4 text-sm",
         xs: "h-7 px-2.5 md:px-3 text-xs",
         // Phone period rows: the padding shrinks so nine proportional labels fit at 360px.
-        compact: "h-8 px-[clamp(0.375rem,2vw,0.75rem)] text-xs",
+        // Nine time ranges fit beside the calendar button on a 390pt phone.
+        compact: "h-8 px-[clamp(0.3rem,1.7vw,0.75rem)] text-xs",
         sm: "h-8 px-3.5 text-xs",
         md: "h-9 px-4.5 text-sm",
         lg: "h-10 px-5 text-base",

@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { useEffectOnChange } from "@/hooks/use-effect-on-change";
 import { useIsMobileViewport } from "@/hooks/use-platform";
+import { activityTexts } from "@/lib/activity-utils";
 import type { TaxonomyCategory } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
@@ -33,10 +34,11 @@ import {
   canDistributeSplitUnits,
   distributeEvenlyUnits,
   distributeRemainingUnits,
+  significantDecimals,
   splitUnitsToAmount,
   toSplitUnits,
 } from "../lib/split-utils";
-import type { TransactionRowVM } from "../lib/transactions-helpers";
+import { hasPayee, type TransactionRowVM } from "../lib/transactions-helpers";
 import type { ActivitySplit, NewActivitySplit } from "../types/cash-activity";
 import { QuickCategorizePopover, type QuickCategorizeScope } from "./quick-categorize-popover";
 
@@ -135,9 +137,13 @@ export function SplitTransactionSheet({
   const taxonomyId = taxonomyForBucket(activity?.cashFlowBucket);
   const currency = activity?.currency || "USD";
   const currencySymbol = formatting.formatCurrencySymbol(currency);
-  // Splits are summed in the currency's fraction digits, but never fewer than two,
-  // so a total with cents in a currency without minor units can still be split.
-  const splitDecimals = Math.max(2, formatting.currencyFractionDigits(currency));
+  // Keep at least cents, the currency's fraction digits, and the total's own decimals
+  // so the split lines can add up to the stored amount.
+  const splitDecimals = Math.max(
+    2,
+    formatting.currencyFractionDigits(currency),
+    significantDecimals(activity?.amount),
+  );
   const totalUnits = toSplitUnits(activity?.amount, splitDecimals);
   const totalAmount = splitUnitsToAmount(Math.abs(totalUnits), splitDecimals);
 
@@ -302,6 +308,9 @@ export function SplitTransactionSheet({
     onOpenChange(false);
   };
 
+  const payee = activity && hasPayee(activity) ? activity.payee : null;
+  const texts = activityTexts(activity?.description, activity?.notes);
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
@@ -314,8 +323,11 @@ export function SplitTransactionSheet({
         <SheetHeader className={cn(isMobile && "border-border border-b px-6 py-4 text-start")}>
           <SheetTitle>{t("spending:split.title")}</SheetTitle>
           <SheetDescription>
-            {activity?.notes ?? t("spending:split.transactionFallback")} ·{" "}
-            {activity?.currency ?? ""}
+            {payee?.name ??
+              texts.description ??
+              texts.note ??
+              t("spending:split.transactionFallback")}{" "}
+            · {activity?.currency ?? ""}
           </SheetDescription>
         </SheetHeader>
 
@@ -531,10 +543,7 @@ export function SplitTransactionSheet({
         )}
 
         <SheetFooter
-          className={cn(
-            "border-t",
-            isMobile ? "border-border px-4 py-4 pb-[calc(var(--inset-bottom)+1rem)]" : "gap-2 pt-4",
-          )}
+          className={cn("border-t", isMobile ? "border-border px-4 py-4 pb-4" : "gap-2 pt-4")}
         >
           {isMobile ? (
             <div className="flex w-full flex-col gap-2">

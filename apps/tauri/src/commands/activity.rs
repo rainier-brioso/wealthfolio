@@ -5,9 +5,12 @@ use log::debug;
 use wealthfolio_core::activities::{
     Activity, ActivityBulkMutationRequest, ActivityBulkMutationResult, ActivityImport,
     ActivitySearchResponse, ActivitySplitEffect, ActivityUpdate, ConvertToTransferRequest,
-    ImportActivitiesResult, ImportAssetCandidate, ImportAssetPreviewItem, ImportMappingData,
-    ImportTemplateData, InternalTransferPairRequest, InternalTransferPairResponse, NewActivity,
-    ParseConfig, ParsedCsvResult, Sort, TransferMatchCandidate, TransferMatchCandidateRequest,
+    GenericMapperConfig, ImportActivitiesResult, ImportAssetCandidate, ImportAssetPreviewItem,
+    ImportMappingData, ImportTemplateData, InternalTransferPairRequest,
+    InternalTransferPairResponse, InterpretStatementRequest, InterpretedStatement,
+    LinkTransferPairsResult, NewActivity, ParseConfig, ParsedStatement, Sort,
+    TransferMatchCandidate, TransferMatchCandidateRequest, TransferMatchReview,
+    TransferPairLinkRequest,
 };
 use wealthfolio_core::health::HealthServiceTrait;
 use wealthfolio_core::utils::time_utils::{
@@ -28,6 +31,7 @@ pub async fn search_activities(
     date_to: Option<String>,           // Optional end date filter (YYYY-MM-DD, inclusive)
     instrument_type_filter: Option<Vec<String>>, // Optional instrument_type filter
     activity_id_filter: Option<Vec<String>>, // Optional exact activity-id filter
+    asset_id_filter: Option<Vec<String>>, // Optional exact asset-id filter
     include_cash_balances: Option<bool>, // Cash balance after each row, for one cash account
     state: ProfileAccess,
 ) -> Result<ActivitySearchResponse, String> {
@@ -62,6 +66,7 @@ pub async fn search_activities(
         date_to_utc_exclusive,
         instrument_type_filter,
         activity_id_filter,
+        asset_id_filter,
     )?;
     if include_cash_balances.unwrap_or(false) {
         activity_service.attach_cash_balances(&mut response).await?;
@@ -81,7 +86,7 @@ pub async fn create_activity(
         .activity_service()
         .create_activity(activity)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(created)
 }
@@ -123,7 +128,7 @@ pub async fn update_activity(
         .activity_service()
         .update_activity(activity)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(updated)
 }
@@ -172,6 +177,17 @@ pub async fn find_transfer_match_candidates(
 }
 
 #[tauri::command]
+pub async fn review_transfer_matches(state: ProfileAccess) -> Result<TransferMatchReview, String> {
+    debug!("Reviewing transfer matches...");
+    state
+        .context()?
+        .activity_service()
+        .review_transfer_matches()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn save_internal_transfer_pair(
     request: InternalTransferPairRequest,
     state: ProfileAccess,
@@ -182,7 +198,7 @@ pub async fn save_internal_transfer_pair(
         .activity_service()
         .save_internal_transfer_pair(request)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(pair)
 }
@@ -211,7 +227,7 @@ pub async fn convert_to_internal_transfer(
         .activity_service()
         .convert_to_internal_transfer(request)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(pair)
 }
@@ -232,6 +248,25 @@ pub async fn link_transfer_activities(
         .map_err(|e| e.to_string())?;
     context.health_service().clear_cache().await;
     Ok(pair)
+}
+
+#[tauri::command]
+pub async fn link_transfer_pairs(
+    pairs: Vec<TransferPairLinkRequest>,
+    state: ProfileAccess,
+) -> Result<LinkTransferPairsResult, String> {
+    let context = state.context()?;
+    debug!("Linking transfer pairs...");
+    // Domain events handle recalculation automatically
+    let result = context
+        .activity_service()
+        .link_transfer_pairs(pairs)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !result.linked.is_empty() {
+        context.health_service().clear_cache().await;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -271,7 +306,7 @@ pub async fn save_activities(
         .activity_service()
         .bulk_mutate_activities(request)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(result)
 }
@@ -398,7 +433,7 @@ pub async fn import_activities(
         .activity_service()
         .import_activities(activities)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(String::from)?;
     context.health_service().clear_cache().await;
     Ok(result)
 }
@@ -419,23 +454,54 @@ pub async fn check_existing_duplicates(
         .map_err(|e| e.to_string())
 }
 
+/// Interprets a statement file with the import template's mapping, or with
+/// the named built-in importer. Reads nothing from the profile and writes
+/// nothing.
 #[tauri::command]
-pub async fn parse_csv(
+pub async fn interpret_statement(
+    content: Vec<u8>,
+    parse_config: ParseConfig,
+    mapping: GenericMapperConfig,
+    importer: Option<String>,
+    timezone: Option<String>,
+) -> Result<InterpretedStatement, String> {
+    // Parsing a large file would hold an async worker and stall other commands.
+    tauri::async_runtime::spawn_blocking(move || {
+        wealthfolio_core::activities::interpret_statement(
+            &content,
+            InterpretStatementRequest {
+                parse_config,
+                mapping,
+                importer,
+                timezone,
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Statement interpret task failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn parse_statement(
     content: Vec<u8>,
     config: ParseConfig,
     state: ProfileAccess,
-) -> Result<ParsedCsvResult, String> {
+) -> Result<ParsedStatement, String> {
     let context = state.context()?;
     debug!(
         "Parsing CSV with {} bytes, config: {:?}",
         content.len(),
         config
     );
-    context
-        .activity_service()
-        .parse_csv(&content, &config)
-        .map_err(|e| {
-            debug!("CSV parse error: {}", e);
-            e.to_string()
-        })
+    let activity_service = context.activity_service();
+    tauri::async_runtime::spawn_blocking(move || {
+        activity_service.parse_statement(&content, &config)
+    })
+    .await
+    .map_err(|e| format!("Statement parse task failed: {e}"))?
+    .map_err(|e| {
+        debug!("CSV parse error: {}", e);
+        String::from(e)
+    })
 }

@@ -52,6 +52,10 @@ pub struct RawAsset {
     /// host decides which kinds are alternative.
     #[serde(default)]
     pub alternative: bool,
+    /// The last day an option contract trades, as the host reads it from the
+    /// asset. A position still held a week after it is worth nothing.
+    #[serde(default)]
+    pub option_expiration: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,8 +69,8 @@ pub struct RawActivity {
     /// `POSTED` | `PENDING` | `DRAFT` | `VOID`; only `POSTED` computes.
     pub status: String,
     pub timestamp: DateTime<Utc>,
-    /// Row creation time: the tiebreaker for same-instant activities
-    /// (date-only imports share one timestamp), before the id.
+    /// Row creation time: tiebreaker for same-instant activities of the same
+    /// type rank (date-only imports share one timestamp), before the id.
     pub created_at: DateTime<Utc>,
     #[serde(default, with = "crate::model::decimal_serde::option")]
     pub quantity: Option<Decimal>,

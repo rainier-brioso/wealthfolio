@@ -69,6 +69,14 @@ export const PERMISSION_CATEGORIES: PermissionCategory[] = [
     riskLevel: 'high',
   },
   {
+    id: 'allocation-targets',
+    name: 'Allocation Targets',
+    description:
+      'Read-only access to your allocation targets and how your holdings compare to them',
+    functions: ['getAll', 'getDrift'],
+    riskLevel: 'high',
+  },
+  {
     id: 'portfolio',
     name: 'Portfolio Data',
     description: 'Access to holdings, portfolio performance, and account valuations',
@@ -250,6 +258,14 @@ export const PERMISSION_CATEGORIES: PermissionCategory[] = [
     description:
       'Access to declared external HTTPS hosts through the host network broker',
     functions: ['request'],
+    riskLevel: 'high',
+  },
+  {
+    id: 'external-links',
+    name: 'External Links',
+    description:
+      'Open pages in your browser and receive the result of a sign-in started there, only on approved network hosts',
+    functions: ['openExternal', 'startRedirectFlow'],
     riskLevel: 'high',
   },
 ];

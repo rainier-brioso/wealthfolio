@@ -22,7 +22,7 @@ use crate::activity_allocations::{
 use crate::activity_assignments::ActivityTaxonomyAssignmentRepositoryTrait;
 use crate::activity_classification::{
     activity_abs_amount, classify_activity, classify_activity_for_aggregation, decimal_to_f64,
-    within_spending_transfer_groups, SpendingClassification,
+    neutral_transfer_groups, posted_only, SpendingClassification,
 };
 use crate::activity_splits::ActivitySplitRepositoryTrait;
 use crate::budget::service::category_meta;
@@ -30,6 +30,7 @@ use crate::category_exclusions::{
     excluded_spending_native, split_spending_allocations, ExclusionIndex,
 };
 use crate::events::EventsService;
+use crate::payees::{ActivityPayees, PayeeRepositoryTrait};
 use crate::settings::SpendingSettingsService;
 
 const SPENDING_TAXONOMY: &str = "spending_categories";
@@ -62,6 +63,7 @@ pub struct AnalyticsService {
     events_service: Arc<EventsService>,
     fx_service: Arc<dyn wealthfolio_core::fx::FxServiceTrait>,
     activity_events: Arc<dyn crate::activity_events::ActivityEventsRepositoryTrait>,
+    payees: Arc<dyn PayeeRepositoryTrait>,
 }
 
 impl AnalyticsService {
@@ -76,6 +78,7 @@ impl AnalyticsService {
         events_service: Arc<EventsService>,
         fx_service: Arc<dyn wealthfolio_core::fx::FxServiceTrait>,
         activity_events: Arc<dyn crate::activity_events::ActivityEventsRepositoryTrait>,
+        payees: Arc<dyn PayeeRepositoryTrait>,
     ) -> Self {
         Self {
             activity_repo,
@@ -87,6 +90,7 @@ impl AnalyticsService {
             events_service,
             fx_service,
             activity_events,
+            payees,
         }
     }
 
@@ -202,9 +206,15 @@ impl AnalyticsService {
         let activities = self
             .activity_repo
             .get_activities_by_account_ids(&all_spending_accounts)
+            .map(posted_only)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let transfer_context_acts: Vec<&Activity> = activities.iter().collect();
-        let transfer_groups = within_spending_transfer_groups(&transfer_context_acts);
+        let transfer_groups = neutral_transfer_groups(
+            &transfer_context_acts,
+            &account_types,
+            self.activity_repo.as_ref(),
+            self.account_repo.as_ref(),
+        )?;
 
         let in_window = |a: &Activity, lo: DateTime<Utc>, hi: DateTime<Utc>| {
             a.activity_date >= lo && a.activity_date <= hi
@@ -762,6 +772,7 @@ impl AnalyticsService {
         let activities = self
             .activity_repo
             .get_activities_by_account_ids(&target_accounts)
+            .map(posted_only)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
         // Pre-load assignments per activity in scope (only for outflow + spending taxonomy).
@@ -904,17 +915,23 @@ fn event_overlaps_window(
     event_end: &str,
     window_start: Option<&DateTime<Utc>>,
     window_end: Option<&DateTime<Utc>>,
+    timezone: &str,
 ) -> bool {
     // Events have YYYY-MM-DD date strings; compare date keys lexicographically.
+    // Window bounds are instants, so read them as days in the user's timezone:
+    // the app sends local-day bounds, which fall on other UTC days.
+    let day_key = |instant: &DateTime<Utc>| {
+        wealthfolio_core::utils::time_utils::activity_date_in_user_timezone(*instant, timezone)
+            .format("%Y-%m-%d")
+            .to_string()
+    };
     if let Some(ws) = window_start {
-        let window_start_key = format!("{}-{:02}-{:02}", ws.year(), ws.month(), ws.day());
-        if event_end < window_start_key.as_str() {
+        if event_end < day_key(ws).as_str() {
             return false;
         }
     }
     if let Some(we) = window_end {
-        let window_end_key = format!("{}-{:02}-{:02}", we.year(), we.month(), we.day());
-        if event_start > window_end_key.as_str() {
+        if event_start > day_key(we).as_str() {
             return false;
         }
     }
@@ -1366,6 +1383,7 @@ impl AnalyticsService {
                     &ev.event.end_date,
                     window_start.as_ref(),
                     window_end.as_ref(),
+                    timezone,
                 )
             })
             .collect();
@@ -1419,13 +1437,18 @@ impl AnalyticsService {
         tagged_activity_ids.dedup();
         let target_account_ids: HashSet<&str> =
             target_accounts.iter().map(String::as_str).collect();
-        let activities = self
+        let mut activities: Vec<Activity> = self
             .activity_repo
             .get_activities_by_ids(&tagged_activity_ids)
+            .map(posted_only)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
             .into_iter()
             .filter(|activity| target_account_ids.contains(activity.account_id.as_str()))
             .collect();
+        if let Some(filter) = req.payee_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            let payees = ActivityPayees::load(self.payees.as_ref(), &tagged_activity_ids).await?;
+            activities.retain(|activity| payees.matches(&activity.id, filter));
+        }
         let mut by_event = group_activities_by_visible_event(
             activities,
             tag_map,
@@ -1598,6 +1621,7 @@ impl AnalyticsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity_classification::within_spending_transfer_groups;
     use async_trait::async_trait;
     use chrono::TimeZone;
     use rust_decimal::Decimal;
@@ -1823,6 +1847,7 @@ mod tests {
         crate::activity_assignments::ActivityTaxonomyAssignment,
     ) {
         let activity = Activity {
+            description: None,
             id: id.to_string(),
             account_id: "card-account".to_string(),
             asset_id: None,
@@ -2043,6 +2068,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn spending_reports_only_count_posted_rows() {
+        let mut income = cash_leg("income", "DEPOSIT", 100, None);
+        income.needs_review = true;
+        let purchase = cash_leg("purchase", "WITHDRAWAL", 25, None);
+        let mut duplicate = cash_leg("duplicate", "WITHDRAWAL", 25, None);
+        duplicate.status = ActivityStatus::Void;
+        let mut cancelled = cash_leg("cancelled", "DEPOSIT", 100, None);
+        cancelled.status = ActivityStatus::Void;
+        let mut draft = cash_leg("draft", "TRANSFER_OUT", 50, Some("draft-group"));
+        draft.status = ActivityStatus::Draft;
+        let mut pending = cash_leg("pending", "DEPOSIT", 15, None);
+        pending.status = ActivityStatus::Pending;
+
+        let rows = posted_only(vec![income, purchase, duplicate, cancelled, draft, pending]);
+        let acts: Vec<&Activity> = rows.iter().collect();
+        let summary = summarize_cash(&acts, &acts, &ExclusionIndex::empty(), &PassthroughFx);
+        assert_eq!(summary.income, 100.0);
+        assert_eq!(summary.outflow, 25.0);
+        assert_eq!(summary.saved, 0.0);
+        assert_eq!(summary.net, 75.0);
+        assert_eq!(summary.count, 2);
+    }
+
+    #[test]
+    fn void_transfer_leg_does_not_change_the_posted_legs_bucket() {
+        let outgoing = cash_leg("out", "TRANSFER_OUT", 40, Some("group"));
+        let mut cancelled = cash_leg("cancelled", "TRANSFER_IN", 40, Some("group"));
+        cancelled.status = ActivityStatus::Void;
+
+        let rows = posted_only(vec![outgoing, cancelled]);
+        let acts: Vec<&Activity> = rows.iter().collect();
+        let summary = summarize_cash(&acts, &acts, &ExclusionIndex::empty(), &PassthroughFx);
+        assert_eq!(summary.saved, 40.0);
+        assert_eq!(summary.from_savings, 0.0);
+        assert_eq!(summary.count, 1);
+    }
+
     /// Living off investments: more came back from savings than went in, and
     /// net still equals the change in cash rather than going negative.
     #[test]
@@ -2216,26 +2279,59 @@ mod tests {
             "2024-01-30",
             "2024-02-02",
             Some(&start),
-            Some(&end)
+            Some(&end),
+            "UTC"
         ));
         assert!(event_overlaps_window(
             "2024-02-10",
             "2024-02-12",
             Some(&start),
-            Some(&end)
+            Some(&end),
+            "UTC"
         ));
         assert!(!event_overlaps_window(
             "2024-01-01",
             "2024-01-31",
             Some(&start),
-            Some(&end)
+            Some(&end),
+            "UTC"
         ));
         assert!(!event_overlaps_window(
             "2024-03-01",
             "2024-03-03",
             Some(&start),
-            Some(&end)
+            Some(&end),
+            "UTC"
         ));
+    }
+
+    /// A local-day window (as the app and the assistant tools send) selects
+    /// events on that day only, west and east of UTC.
+    #[test]
+    fn event_window_reads_bounds_as_local_days() {
+        let instant = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let cases = [
+            // Jan 1 in Toronto ends at 04:59Z on Jan 2.
+            (
+                "America/Toronto",
+                "2026-01-01T05:00:00Z",
+                "2026-01-02T04:59:59.999Z",
+            ),
+            // Jan 1 in Madrid starts at 23:00Z on Dec 31.
+            (
+                "Europe/Madrid",
+                "2025-12-31T23:00:00Z",
+                "2026-01-01T22:59:59.999Z",
+            ),
+        ];
+        for (timezone, start, end) in cases {
+            let (start, end) = (instant(start), instant(end));
+            let overlaps =
+                |day: &str| event_overlaps_window(day, day, Some(&start), Some(&end), timezone);
+            assert!(overlaps("2026-01-01"), "{timezone}");
+            assert!(!overlaps("2025-12-31"), "{timezone}");
+            assert!(!overlaps("2026-01-02"), "{timezone}");
+        }
     }
 
     #[test]

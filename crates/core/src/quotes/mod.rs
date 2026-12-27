@@ -65,8 +65,8 @@ pub use types::{quote_id, AssetId, Currency, Day, ProviderId, QuoteSource};
 
 // Re-export sync state types
 pub use sync_state::{
-    MarketSyncMode, ProviderSyncStats, QuoteSyncState, QuoteSyncStateUpdate, SymbolSyncPlan,
-    SyncCategory, SyncMode, SyncStateStore,
+    MarketSyncMode, ProviderSyncStats, QuoteSyncState, QuoteSyncStateUpdate, ScheduledPass,
+    SymbolSyncPlan, SyncCategory, SyncMode, SyncStateStore,
 };
 
 // Re-export sync service types
@@ -77,8 +77,8 @@ pub use sync::{
 
 // Re-export unified service types
 pub use service::{
-    FetchDividendsParams, LatestQuoteSnapshot, ProviderInfo, QuoteService, QuoteServiceTrait,
-    SparseAssetMarketFacts,
+    search_result_matches_query, FetchDividendsParams, LatestQuoteSnapshot, ProviderInfo,
+    QuoteService, QuoteServiceTrait, SparseAssetMarketFacts, TurnedOffProvider,
 };
 
 // Re-export import types

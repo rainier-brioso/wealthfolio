@@ -1,23 +1,14 @@
-import {
-  Button,
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-  Icons,
-  Spinner,
-} from "@wealthfolio/ui";
+import { Button, ColumnsPanel, Icons, Spinner } from "@wealthfolio/ui";
 import type { Table } from "@tanstack/react-table";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChangesSummary, LocalTransaction } from "./types";
 
-// Columns that can be toggled (exclude select, status indicator, actions)
+// Columns that can be shown, hidden and moved (exclude select, status indicator, actions)
 const TOGGLEABLE_COLUMNS = [
   "activityType",
   "subtype",
+  "isExternal",
   "instrumentType",
   "activityStatus",
   "date",
@@ -30,6 +21,7 @@ const TOGGLEABLE_COLUMNS = [
   "fxRate",
   "accountName",
   "currency",
+  "description",
   "comment",
 ];
 
@@ -44,11 +36,13 @@ interface ActivityDataGridToolbarProps<TRow extends LocalTransaction> {
   changesSummary: ChangesSummary;
   /** Whether a save operation is in progress */
   isSaving: boolean;
-  /** Table instance for column visibility */
+  /** Table instance for the columns panel */
   table: Table<TRow>;
-  /** Column ids offered in the visibility menu (defaults to the investment columns) */
+  /** A saved column order exists, so it can be reset */
+  hasCustomColumnOrder: boolean;
+  /** Column ids offered in the columns panel (defaults to the investment columns) */
   toggleableColumns?: readonly string[];
-  /** Menu labels for columns this toolbar does not name itself */
+  /** Panel labels for columns this toolbar does not name itself */
   columnLabels?: Record<string, string>;
   /** Handler for adding a new row */
   onAddRow: () => void;
@@ -56,6 +50,8 @@ interface ActivityDataGridToolbarProps<TRow extends LocalTransaction> {
   onDeleteSelected: () => void;
   /** Handler for approving selected synced activities */
   onApproveSelected: () => void;
+  /** More actions for the selected rows, shown with the ones below */
+  selectionActions?: ReactNode;
   /** Handler for saving changes */
   onSave: () => void;
   /** Handler for canceling/discarding changes */
@@ -91,11 +87,13 @@ export function ActivityDataGridToolbar<TRow extends LocalTransaction = LocalTra
   changesSummary,
   isSaving,
   table,
+  hasCustomColumnOrder,
   toggleableColumns = TOGGLEABLE_COLUMNS,
   columnLabels,
   onAddRow,
   onDeleteSelected,
   onApproveSelected,
+  selectionActions,
   onSave,
   onCancel,
   onLinkSelected,
@@ -110,10 +108,11 @@ export function ActivityDataGridToolbar<TRow extends LocalTransaction = LocalTra
 }: ActivityDataGridToolbarProps<TRow>) {
   const { t } = useTranslation();
 
-  // Column display names for the visibility menu
+  // Column display names for the columns panel
   const columnDisplayNames: Record<string, string> = {
     activityType: t("activity:datagrid.column.type"),
     subtype: t("activity:datagrid.column.subtype"),
+    isExternal: t("activity:datagrid.column.external"),
     activityStatus: t("activity:datagrid.column.status"),
     date: t("activity:datagrid.column.date_time"),
     assetSymbol: t("activity:datagrid.column.symbol"),
@@ -126,6 +125,7 @@ export function ActivityDataGridToolbar<TRow extends LocalTransaction = LocalTra
     accountName: t("activity:datagrid.column.account"),
     currency: t("activity:datagrid.column.currency"),
     instrumentType: t("activity:datagrid.column.instrument"),
+    description: t("activity:datagrid.column.description"),
     comment: t("activity:datagrid.column.comment"),
     ...columnLabels,
   };
@@ -195,48 +195,28 @@ export function ActivityDataGridToolbar<TRow extends LocalTransaction = LocalTra
           <span>{t("activity:datagrid.add")}</span>
         </Button>
 
-        {/* Column visibility dropdown */}
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                variant="outline"
-                size="xs"
-                className="shrink-0 rounded-md px-2"
-                title={t("activity:table_toggle_columns")}
-                aria-label={t("activity:table_toggle_columns")}
-              />
-            }
-          >
-            <Icons.Settings2 className="h-3.5 w-3.5" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
-            {/* A menu label must sit inside a group; it then names the group. */}
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="text-xs">
-                {t("activity:table_toggle_columns")}
-              </DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {table
-                .getAllColumns()
-                .filter((column) => toggleableColumns.includes(column.id))
-                .map((column) => (
-                  <DropdownMenuCheckboxItem
-                    key={column.id}
-                    className="text-xs"
-                    checked={column.getIsVisible()}
-                    onCheckedChange={(value) => column.toggleVisibility(!!value)}
-                  >
-                    {columnDisplayNames[column.id] || column.id}
-                  </DropdownMenuCheckboxItem>
-                ))}
-            </DropdownMenuGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <ColumnsPanel
+          table={table}
+          trigger={
+            <Button
+              variant="outline"
+              size="xs"
+              className="shrink-0 rounded-md px-2"
+              title={t("ui:dataTable.columns")}
+              aria-label={t("ui:dataTable.columns")}
+            >
+              <Icons.Settings2 className="h-3.5 w-3.5" />
+            </Button>
+          }
+          columnIds={toggleableColumns}
+          getLabel={(column) => columnDisplayNames[column.id] || column.id}
+          hasCustomColumnOrder={hasCustomColumnOrder}
+        />
 
         {selectedRowCount > 0 && (
           <>
             <div className="bg-border mx-1 h-4 w-px" />
+            {selectionActions}
             {selectedPendingCount > 0 && (
               <Button
                 onClick={onApproveSelected}

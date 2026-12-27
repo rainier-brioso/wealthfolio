@@ -10,6 +10,19 @@ import {
 
 describe("schemas", () => {
   describe("newContributionLimitSchema", () => {
+    it.each([1899, 10000, 2147483647])(
+      "rejects unsupported contribution year %s",
+      (contributionYear) => {
+        expect(
+          newContributionLimitSchema.safeParse({
+            groupName: "TFSA",
+            contributionYear,
+            limitAmount: 7000,
+          }).success,
+        ).toBe(false);
+      },
+    );
+
     it("accepts date strings with or without seconds", () => {
       for (const date of ["2024-01-01T12:00Z", "2024-01-01T12:00:00.000Z"]) {
         const result = newContributionLimitSchema.safeParse({
@@ -125,6 +138,20 @@ describe("schemas", () => {
       expect(result.success).toBe(true);
       if (result.success) {
         expect(result.data.quoteMode).toBe(QuoteMode.MANUAL);
+      }
+    });
+
+    it("should accept a Yahoo future or FX symbol", () => {
+      for (const symbol of ["GC=F", "EURUSD=X"]) {
+        const result = importActivitySchema.safeParse({
+          accountId: "account-1",
+          activityType: "BUY",
+          date: "2024-01-15",
+          symbol,
+          unitPrice: 2000,
+          isDraft: false,
+        });
+        expect(result.success).toBe(true);
       }
     });
 

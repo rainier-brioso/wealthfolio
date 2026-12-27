@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AssetKind } from "@/lib/constants";
 import type { Asset } from "@/lib/types";
-import { getNoQuoteReasonText, isExpiredOptionAsset, toParsedAsset } from "./asset-utils";
+import {
+  getNoQuoteReasonText,
+  isExpiredOptionAsset,
+  optionExpiryInstant,
+  toParsedAsset,
+} from "./asset-utils";
 
 const makeAsset = (overrides: Partial<Asset> = {}): Asset => ({
   id: "asset-1",
@@ -20,6 +25,17 @@ const makeAsset = (overrides: Partial<Asset> = {}): Asset => ({
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("optionExpiryInstant", () => {
+  it("falls after a trade made on the expiration day, in the user's timezone", () => {
+    const expiry = optionExpiryInstant("2026-04-26", "America/New_York");
+
+    expect(expiry).toBe("2026-04-27T03:59:59.000Z");
+    // The buy form's default time, 4:00 pm.
+    expect(expiry > "2026-04-26T20:00:00.000Z").toBe(true);
+    expect(optionExpiryInstant("2026-04-26", "Asia/Tokyo")).toBe("2026-04-26T14:59:59.000Z");
+  });
 });
 
 describe("isExpiredOptionAsset", () => {
@@ -67,6 +83,19 @@ describe("isExpiredOptionAsset", () => {
 });
 
 describe("getNoQuoteReasonText", () => {
+  it.each(["LAST_ERROR", "FUTURE_REASON"])(
+    "does not display saved diagnostic text for %s",
+    (code) => {
+      const text = getNoQuoteReasonText({
+        quote: null,
+        isStale: true,
+        effectiveMarketDate: "2026-04-27",
+        noQuoteReason: { code, message: "FAKE-KEY-2531 /private/portfolio.db" },
+      });
+      expect(text).not.toContain("FAKE-KEY");
+      expect(text).not.toContain("/private");
+    },
+  );
   it("uses the backend reason when present", () => {
     expect(
       getNoQuoteReasonText({

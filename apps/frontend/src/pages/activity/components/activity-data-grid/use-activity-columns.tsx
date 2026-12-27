@@ -32,7 +32,6 @@ import { ActivityOperations } from "../activity-operations";
 import { ActivityTypeBadge } from "../activity-type-badge";
 import { StatusHeaderIndicator, StatusIndicator } from "./status-indicator";
 import { isPendingReview, type LocalTransaction } from "./types";
-import { NeedsReviewStripe } from "@/components/needs-review";
 import { SELECTION_SLOT } from "@/lib/hover-slot";
 
 // Status badge variants (labels are resolved via translation at render time)
@@ -104,9 +103,9 @@ const getSubtypeDisplayLabel = (t: TFunction, subtype: string, optionLabel?: str
 };
 
 /**
- * The row gutter: for a row pending review, the review icon (and the stripe on
- * the leading edge), then the selection checkbox. The icon comes first so it
- * lines up with the stripe and never moves when the checkbox appears on hover.
+ * The row gutter: for a row pending review, the review icon, then the
+ * selection checkbox. The icon comes first so it never moves when the checkbox
+ * appears on hover.
  */
 export function createSelectColumn<TRow extends LocalTransaction>(t: TFunction): ColumnDef<TRow> {
   return {
@@ -130,7 +129,6 @@ export function createSelectColumn<TRow extends LocalTransaction>(t: TFunction):
     },
     cell: ({ row }) => (
       <div className="flex items-center gap-1.5">
-        {isPendingReview(row.original) && <NeedsReviewStripe />}
         <span className="flex w-3.5 shrink-0">
           <StatusIndicator transaction={row.original} />
         </span>
@@ -198,6 +196,10 @@ export function useActivityColumns({
     [t],
   );
 
+  const accountTypeById = useMemo(
+    () => new Map(accounts.map((account) => [account.id, account.accountType])),
+    [accounts],
+  );
   const accountOptions = useMemo(
     () =>
       accounts.map((account) => ({
@@ -456,7 +458,15 @@ export function useActivityColumns({
       },
 
       // === Notes + actions ===
-      // 14. Comment
+      // 14. The statement's text
+      {
+        accessorKey: "description",
+        header: t("activity:datagrid.column.description"),
+        size: 220,
+        enableSorting: false,
+        meta: { cell: { variant: "long-text" } },
+      },
+      // 15. Comment
       {
         accessorKey: "comment",
         header: t("activity:datagrid.column.comment"),
@@ -502,6 +512,7 @@ export function useActivityColumns({
               onDelete={onDelete}
               onLinkTransfer={onLinkTransfer}
               onUnlinkTransfer={onUnlinkTransfer}
+              accountType={accountTypeById.get(row.original.accountId)}
             />
           </div>
         ),
@@ -509,6 +520,7 @@ export function useActivityColumns({
     ],
     [
       accountOptions,
+      accountTypeById,
       activityTypeOptions,
       formatting,
       handleSymbolSearch,

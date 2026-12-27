@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { ActivityType, InstrumentType } from "@/lib/constants";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ActivityType, InstrumentType, METADATA_CONTRACT_MULTIPLIER } from "@/lib/constants";
 import { mapActivityTypeToPicker } from "../utils/activity-form-utils";
 import { feeFormSchema } from "../components/forms/fee-form";
 import { taxFormSchema } from "../components/forms/tax-form";
@@ -28,6 +28,168 @@ describe("trade asset identity defaults", () => {
       });
     },
   );
+
+  it.each(["INTEREST", "DIVIDEND", "SPLIT"] as const)(
+    "keeps a stored bond's identity when a row opens as %s",
+    (type) => {
+      const bond = {
+        assetId: "asset-bond",
+        assetSymbol: "ZZBOND",
+        instrumentType: InstrumentType.BOND,
+        assetQuoteCcy: "EUR",
+        currency: "EUR",
+        activityType: ActivityType.BUY,
+      };
+      const defaults = ACTIVITY_FORM_CONFIG[type].getDefaults(bond, []);
+
+      expect(defaults).toMatchObject({
+        symbol: "ZZBOND",
+        existingAssetId: "asset-bond",
+        symbolInstrumentType: InstrumentType.BOND,
+        symbolQuoteCcy: "EUR",
+      });
+      // Saved as it opened, the row names the stored asset by id.
+      const payload = ACTIVITY_FORM_CONFIG[type].toPayload({
+        ...defaults,
+        accountId: "acc-eur",
+        activityDate: new Date("2026-02-01T10:00:00.000Z"),
+        amount: 10,
+        splitRatio: 2,
+      } as never);
+      expect(payload).toMatchObject({ existingAssetId: "asset-bond" });
+    },
+  );
+
+  it("opens a row without an asset with no asset identity", () => {
+    const defaults = ACTIVITY_FORM_CONFIG.INTEREST.getDefaults(
+      { activityType: ActivityType.DEPOSIT, currency: "EUR" },
+      [],
+    );
+    expect(defaults).not.toHaveProperty("existingAssetId");
+  });
+});
+
+describe("charge defaults", () => {
+  const charges = {
+    BUY: ["fee", "tax"],
+    SELL: ["fee", "tax"],
+    DIVIDEND: ["tax"],
+    INTEREST: ["tax"],
+  };
+
+  it.each(Object.entries(charges))(
+    "leaves %s charges empty when new or saved as 0, so typing replaces them",
+    (type, fields) => {
+      const config = ACTIVITY_FORM_CONFIG[type as keyof typeof charges];
+      const added = config.getDefaults(undefined, []) as Record<string, unknown>;
+      const edited = config.getDefaults({ fee: "0", tax: "0" }, []) as Record<string, unknown>;
+      const charged = config.getDefaults({ fee: "1.5", tax: "-2" }, []) as Record<string, unknown>;
+
+      for (const field of fields) {
+        expect(added[field]).toBeUndefined();
+        expect(edited[field]).toBeUndefined();
+      }
+      expect(charged.tax).toBe(2);
+    },
+  );
+});
+
+describe("fee and tax lines", () => {
+  // Payloads are typed per form; only the line-bearing ones carry metadata.
+  const metadataOf = (payload: object) => (payload as { metadata?: unknown }).metadata;
+
+  const stored = {
+    fee: "9.99",
+    tax: "1.5",
+    metadata: {
+      charges: [
+        { category: "fee", label: "Commission", amount: "8.00" },
+        { category: "fee", label: "Exchange fee", amount: "1.99" },
+        { category: "tax", label: "Stamp duty", amount: "1.50" },
+      ],
+    },
+  };
+
+  it.each(["BUY", "SELL"] as const)("opens and saves a %s's lines", (type) => {
+    const config = ACTIVITY_FORM_CONFIG[type];
+    const defaults = config.getDefaults(stored, []);
+    expect(defaults).toMatchObject({
+      feeLines: [
+        { label: "Commission", amount: 8 },
+        { label: "Exchange fee", amount: 1.99 },
+      ],
+      taxLines: [{ label: "Stamp duty", amount: 1.5 }],
+      hadChargeLines: true,
+    });
+
+    expect(metadataOf(config.toPayload(defaults as never))).toEqual({
+      charges: [
+        { category: "fee", label: "Commission", amount: "8" },
+        { category: "fee", label: "Exchange fee", amount: "1.99" },
+        { category: "tax", label: "Stamp duty", amount: "1.5" },
+      ],
+    });
+    expect(
+      metadataOf(config.toPayload({ ...defaults, feeLines: [], taxLines: [] } as never)),
+    ).toEqual({ charges: null });
+  });
+
+  it("saves an option's lines next to its contract multiplier", () => {
+    const payload = ACTIVITY_FORM_CONFIG.BUY.toPayload({
+      symbolInstrumentType: InstrumentType.OPTION,
+      contractMultiplier: 10,
+      fee: 1,
+      feeLines: [{ label: "Commission", amount: 1 }],
+    } as never);
+    expect(metadataOf(payload)).toEqual({
+      [METADATA_CONTRACT_MULTIPLIER]: 10,
+      charges: [{ category: "fee", label: "Commission", amount: "1" }],
+    });
+  });
+
+  it.each(["DIVIDEND", "INTEREST"] as const)(
+    "leaves a %s's fee lines alone, having no fee field",
+    (type) => {
+      const config = ACTIVITY_FORM_CONFIG[type];
+      const defaults = config.getDefaults(stored, []);
+      expect(defaults).toMatchObject({ chargeLinesLocked: true });
+      expect(defaults).not.toHaveProperty("taxLines");
+      expect(config.toPayload(defaults as never)).not.toHaveProperty("metadata");
+    },
+  );
+
+  it.each(["BUY", "DIVIDEND"] as const)("sends no metadata for a %s without lines", (type) => {
+    const config = ACTIVITY_FORM_CONFIG[type];
+    expect(config.toPayload(config.getDefaults({ tax: "1" }, []) as never)).not.toHaveProperty(
+      "metadata",
+    );
+  });
+});
+
+describe("securities transfer defaults", () => {
+  it("keeps the stored asset, its kind and quote currency when editing", () => {
+    const defaults = ACTIVITY_FORM_CONFIG.TRANSFER.getDefaults(
+      {
+        activityType: ActivityType.TRANSFER_IN,
+        accountId: "a",
+        assetId: "asset-bond",
+        assetSymbol: "BOND1",
+        instrumentType: InstrumentType.BOND,
+        assetQuoteCcy: "EUR",
+        currency: "EUR",
+        quantity: "10",
+      },
+      [],
+    );
+
+    expect(defaults).toMatchObject({
+      transferMode: "securities",
+      assetId: "BOND1",
+      existingAssetId: "asset-bond",
+      symbolInstrumentType: InstrumentType.BOND,
+      symbolQuoteCcy: "EUR",
+    });
+  });
 });
 
 describe("cash transfer defaults", () => {
@@ -211,11 +373,99 @@ describe("conversion defaults", () => {
         accountId: "acc-1",
         activityType: ActivityType.ADJUSTMENT,
         subtype: "CONVERSION_IN",
-        date: new Date(own),
+        date: own,
         counterpartDate: other,
       },
       [],
     ) as { activityDate: Date };
     expect(defaults.activityDate.toISOString()).toBe(new Date(first).toISOString());
   });
+});
+
+describe("date defaults", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // The date picker shows hours and minutes only, so a new activity must not
+  // carry seconds the user can neither see nor change.
+  it.each(Object.keys(ACTIVITY_FORM_CONFIG) as (keyof typeof ACTIVITY_FORM_CONFIG)[])(
+    "starts a new %s at the current minute",
+    (type) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 10, 27, 14, 35, 42, 123));
+
+      const defaults = ACTIVITY_FORM_CONFIG[type].getDefaults(undefined, []) as {
+        activityDate: Date;
+      };
+
+      expect(defaults.activityDate).toEqual(new Date(2026, 10, 27, 14, 35, 0, 0));
+    },
+  );
+
+  it("keeps a saved activity's seconds when editing it", () => {
+    const date = "2026-11-27T14:35:42.123Z";
+    const defaults = ACTIVITY_FORM_CONFIG.SELL.getDefaults({ date }, []) as {
+      activityDate: Date;
+    };
+
+    expect(defaults.activityDate.toISOString()).toBe(date);
+  });
+});
+
+describe("the description field", () => {
+  it.each(Object.keys(ACTIVITY_FORM_CONFIG) as (keyof typeof ACTIVITY_FORM_CONFIG)[])(
+    "the %s form loads and saves it, and leaves one it did not load out",
+    (type) => {
+      const config = ACTIVITY_FORM_CONFIG[type];
+      const save = (description?: string) => {
+        const defaults = config.getDefaults(
+          {
+            id: "activity-1",
+            accountId: "account-1",
+            activityType: config.activityType as ActivityType,
+            date: "2024-03-15T00:00:00Z",
+            currency: "USD",
+            amount: "12.40",
+            quantity: "1",
+            unitPrice: "12.40",
+            comment: "Weekly shop",
+            description,
+          },
+          [],
+        ) as Record<string, unknown>;
+        expect(defaults.comment).toBe("Weekly shop");
+        return config.toPayload(defaults as never) as Record<string, unknown>;
+      };
+
+      expect(save("CARD TESCO 3021").description).toBe("CARD TESCO 3021");
+      // JSON leaves undefined out, so the stored description is kept.
+      expect(save().description).toBeUndefined();
+    },
+  );
+
+  it.each(Object.keys(ACTIVITY_FORM_CONFIG) as (keyof typeof ACTIVITY_FORM_CONFIG)[])(
+    "the %s form opens without a note that repeats it, except on a linked row",
+    (type) => {
+      const config = ACTIVITY_FORM_CONFIG[type];
+      const note = (sourceGroupId?: string) =>
+        (
+          config.getDefaults(
+            {
+              id: "activity-1",
+              accountId: "account-1",
+              activityType: config.activityType as ActivityType,
+              date: "2024-03-15T00:00:00Z",
+              comment: "CARD TESCO 3021",
+              description: "CARD TESCO 3021",
+              sourceGroupId,
+            },
+            [],
+          ) as { comment?: string | null }
+        ).comment;
+
+      expect(note()).toBeNull();
+      expect(note("pair")).toBe("CARD TESCO 3021");
+    },
+  );
 });

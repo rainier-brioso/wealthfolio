@@ -11,18 +11,18 @@ use crate::{
 };
 
 use chrono::NaiveDate;
-use log::{debug, info};
+use log::{debug, info, warn};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use wealthfolio_core::{
     accounts::{
-        account_supports_portfolio_scope, account_supports_purpose, Account, AccountPurpose,
-        TrackingMode,
+        account_in_aggregate_scope, account_supports_portfolio_scope, account_supports_purpose,
+        Account, AccountPurpose, TrackingMode,
     },
     allocation::{AllocationHoldings, PortfolioAllocations},
     health::HealthServiceTrait,
-    holdings::{Holding, HoldingListItem},
+    holdings::{Holding, HoldingsListResponse, HoldingsScope, RealizedSales},
     income::IncomeSummary,
     lots::AssetLotView,
     performance::{
@@ -30,14 +30,15 @@ use wealthfolio_core::{
         performance_account_ids_from_map, performance_account_tracking_modes_from_map,
         performance_account_types_from_map, performance_tracking_composition,
         sync_performance_summary_quality, unique_account_ids, DataQualityStatus, PerformanceResult,
-        PerformanceSummaryBatchScope, PerformanceSummaryProfile, SimplePerformanceMetrics,
-        PERFORMANCE_SUMMARY_BATCH_PARALLELISM,
+        PerformanceSummaryBatchScope, PerformanceSummaryProfile, ReportingCurrency,
+        SimplePerformanceMetrics, PERFORMANCE_SUMMARY_BATCH_PARALLELISM,
     },
     portfolio::snapshot::{
         check_holdings_import as validate_holdings_import, holdings_import_data_source,
         snapshot_date_requires_remediation, validate_holdings_import_snapshot, CashBalanceInput,
         HoldingsImportPositionValidationInput, HoldingsImportSnapshotValidationInput,
-        ManualHoldingInput, ManualSnapshotRequest, ManualSnapshotService, SnapshotSource,
+        ManualHoldingEntry, ManualHoldingInput, ManualHoldingsEntry, ManualSnapshotRequest,
+        ManualSnapshotService, SnapshotSource,
     },
     portfolios::{AccountScope, ResolvedAccountScope},
     quotes::MarketSyncMode,
@@ -68,6 +69,7 @@ pub struct AccountScopeInput {
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceSummaryScopeInput {
     pub account_ids: Vec<String>,
+    pub reporting_currency: Option<ReportingCurrency>,
 }
 
 impl AccountScopeInput {
@@ -103,12 +105,30 @@ pub(super) fn holdings_account_ids(
     state: &ServiceContext,
     account_ids: &[String],
 ) -> Result<Vec<String>, String> {
+    account_ids_for_purpose(state, account_ids, AccountPurpose::Holdings)
+}
+
+/// The purpose whose accounts a valuation read covers. Liability accounts such as
+/// credit cards are left out unless the caller asks for them.
+fn valuation_purpose(include_liabilities: Option<bool>) -> AccountPurpose {
+    if include_liabilities.unwrap_or(false) {
+        AccountPurpose::NetWorth
+    } else {
+        AccountPurpose::Holdings
+    }
+}
+
+fn account_ids_for_purpose(
+    state: &ServiceContext,
+    account_ids: &[String],
+    purpose: AccountPurpose,
+) -> Result<Vec<String>, String> {
     Ok(state
         .account_service()
         .get_accounts_by_ids(account_ids)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|account| account_supports_portfolio_scope(account, AccountPurpose::Holdings))
+        .filter(|account| account_supports_portfolio_scope(account, purpose))
         .map(|account| account.id)
         .collect())
 }
@@ -124,6 +144,31 @@ fn performance_accounts_by_id(
         .into_iter()
         .map(|account| (account.id.clone(), account))
         .collect())
+}
+
+struct ResolvedPerformanceScope {
+    resolved: wealthfolio_core::portfolios::ResolvedAccountScope,
+    accounts_by_id: HashMap<String, Account>,
+    account_ids: Vec<String>,
+}
+
+fn resolve_performance_scope_accounts(
+    state: &ServiceContext,
+    filter: AccountScopeInput,
+) -> Result<ResolvedPerformanceScope, String> {
+    let base_currency = state.get_base_currency();
+    let account_filter = filter.into_account_filter()?;
+    let resolved = state
+        .portfolio_service()
+        .resolve_performance_account_scope(&account_filter, &base_currency)
+        .map_err(|e| e.to_string())?;
+    let accounts_by_id = performance_accounts_by_id(state, &resolved.account_ids)?;
+    let account_ids = performance_account_ids_from_map(&accounts_by_id, &resolved.account_ids);
+    Ok(ResolvedPerformanceScope {
+        resolved,
+        accounts_by_id,
+        account_ids,
+    })
 }
 
 fn income_account_ids(
@@ -191,14 +236,23 @@ pub async fn update_portfolio(handle: AppHandle, state: ProfileAccess) -> Result
     Ok(())
 }
 
-async fn resolve_scope(
+/// Resolves a scope to the accounts whose holdings it reports.
+fn resolve_holdings_scope(
     filter: &AccountScope,
     state: &ServiceContext,
+) -> Result<ResolvedAccountScope, String> {
+    resolve_scope_for_purpose(filter, state, AccountPurpose::Holdings)
+}
+
+fn resolve_scope_for_purpose(
+    filter: &AccountScope,
+    state: &ServiceContext,
+    purpose: AccountPurpose,
 ) -> Result<ResolvedAccountScope, String> {
     let base_currency = state.get_base_currency();
     state
         .portfolio_service()
-        .resolve_account_scope(filter, &base_currency)
+        .resolve_account_scope_for_purpose(filter, &base_currency, purpose)
         .map_err(|e| e.to_string())
 }
 
@@ -209,7 +263,7 @@ async fn resolve_current_valuation_scope(
     let base_currency = state.get_base_currency();
     let resolved = state
         .portfolio_service()
-        .resolve_account_scope(filter, &base_currency)
+        .resolve_account_scope_for_purpose(filter, &base_currency, AccountPurpose::Holdings)
         .map_err(|e| e.to_string())?;
 
     let account_ids = match filter {
@@ -247,13 +301,15 @@ pub async fn get_holdings_list(
     state: ProfileAccess,
     filter: AccountScopeInput,
     include_closed: Option<bool>,
-) -> Result<Vec<HoldingListItem>, String> {
+) -> Result<HoldingsListResponse, String> {
     let context = state.context()?;
     debug!("Get holdings list...");
     let filter = filter.into_account_filter()?;
-    let holdings =
-        get_holdings_for_filter(context.as_ref(), filter, include_closed.unwrap_or(false)).await?;
-    Ok(holdings.into_iter().map(HoldingListItem::from).collect())
+    Ok(
+        get_holdings_scope_for_filter(context.as_ref(), filter, include_closed.unwrap_or(false))
+            .await?
+            .into(),
+    )
 }
 
 async fn get_holdings_for_filter(
@@ -261,30 +317,33 @@ async fn get_holdings_for_filter(
     filter: AccountScope,
     include_closed: bool,
 ) -> Result<Vec<Holding>, String> {
+    get_holdings_scope_for_filter(state, filter, include_closed)
+        .await?
+        .require_complete()
+        .map_err(|e| e.to_string())
+}
+
+async fn get_holdings_scope_for_filter(
+    state: &ServiceContext,
+    filter: AccountScope,
+    include_closed: bool,
+) -> Result<HoldingsScope, String> {
     let base_currency = state.get_base_currency();
-    let resolved = resolve_scope(&filter, state).await?;
-    let account_ids = holdings_account_ids(state, &resolved.account_ids)?;
+    let resolved = resolve_holdings_scope(&filter, state)?;
+    let account_ids = &resolved.account_ids;
     if account_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HoldingsScope::default());
     }
-    if account_ids.len() == 1 {
-        state
-            .holdings_service()
-            .get_holdings_with_options(&account_ids[0], &base_currency, include_closed)
-            .await
-            .map_err(|e| e.to_string())
-    } else {
-        state
-            .holdings_service()
-            .get_holdings_for_accounts_with_options(
-                &account_ids,
-                &base_currency,
-                &resolved.scope_id,
-                include_closed,
-            )
-            .await
-            .map_err(|e| e.to_string())
-    }
+    state
+        .holdings_service()
+        .get_holdings_scope(
+            account_ids,
+            &base_currency,
+            &resolved.scope_id,
+            include_closed,
+        )
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -310,29 +369,30 @@ pub async fn get_holding(
 pub async fn get_asset_holdings(
     state: ProfileAccess,
     asset_id: String,
-) -> Result<Vec<Holding>, String> {
+    filter: Option<AccountScopeInput>,
+) -> Result<HoldingsListResponse, String> {
     let context = state.context()?;
-    debug!("Get holdings for asset {} across all accounts", asset_id);
+    debug!("Get holdings for asset {}", asset_id);
     let base_currency = context.get_base_currency();
-    let accounts = context
-        .account_service()
-        .get_active_accounts()
-        .map_err(|e| format!("Failed to get accounts: {}", e))?;
-
-    let mut result = Vec::new();
-    for account in accounts {
-        if !account_supports_purpose(&account.account_type, AccountPurpose::Holdings) {
-            continue;
-        }
-        if let Ok(Some(holding)) = context
-            .holdings_service()
-            .get_holding(&account.id, &asset_id, &base_currency)
-            .await
-        {
-            result.push(holding);
-        }
-    }
-    Ok(result)
+    let ids = if let Some(filter) = filter {
+        let filter = filter.into_account_filter()?;
+        resolve_holdings_scope(&filter, &context)?.account_ids
+    } else {
+        context
+            .account_service()
+            .get_active_accounts()
+            .map_err(|e| format!("Failed to get accounts: {}", e))?
+            .into_iter()
+            .filter(|account| account_supports_portfolio_scope(account, AccountPurpose::Holdings))
+            .map(|account| account.id)
+            .collect::<Vec<_>>()
+    };
+    context
+        .holdings_service()
+        .get_asset_holdings_scope(&ids, &asset_id, &base_currency)
+        .await
+        .map(Into::into)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -358,8 +418,8 @@ pub async fn get_portfolio_allocations(
     let context = state.context()?;
     let base_currency = context.get_base_currency();
     let filter = filter.into_account_filter()?;
-    let resolved = resolve_scope(&filter, &context).await?;
-    let account_ids = holdings_account_ids(&context, &resolved.account_ids)?;
+    let resolved = resolve_holdings_scope(&filter, &context)?;
+    let account_ids = &resolved.account_ids;
     if account_ids.len() == 1 {
         context
             .allocation_service()
@@ -369,11 +429,7 @@ pub async fn get_portfolio_allocations(
     } else {
         context
             .allocation_service()
-            .get_portfolio_allocations_for_accounts(
-                &account_ids,
-                &base_currency,
-                &resolved.scope_id,
-            )
+            .get_portfolio_allocations_for_accounts(account_ids, &base_currency, &resolved.scope_id)
             .await
             .map_err(|e| e.to_string())
     }
@@ -389,8 +445,8 @@ pub async fn get_holdings_by_allocation(
     let context = state.context()?;
     let base_currency = context.get_base_currency();
     let filter = filter.into_account_filter()?;
-    let resolved = resolve_scope(&filter, &context).await?;
-    let account_ids = holdings_account_ids(&context, &resolved.account_ids)?;
+    let resolved = resolve_holdings_scope(&filter, &context)?;
+    let account_ids = &resolved.account_ids;
     if account_ids.len() == 1 {
         context
             .allocation_service()
@@ -401,7 +457,7 @@ pub async fn get_holdings_by_allocation(
         context
             .allocation_service()
             .get_holdings_by_allocation_for_accounts(
-                &account_ids,
+                account_ids,
                 &base_currency,
                 &taxonomy_id,
                 &category_id,
@@ -419,6 +475,7 @@ pub async fn get_historical_valuations(
     filter: Option<AccountScopeInput>,
     start_date: Option<String>,
     end_date: Option<String>,
+    include_liabilities: Option<bool>,
 ) -> Result<Vec<DailyAccountValuation>, String> {
     let context = state.context()?;
     let started_at = Instant::now();
@@ -444,13 +501,13 @@ pub async fn get_historical_valuations(
         .transpose()?;
 
     let result = if let Some(input) = filter {
-        let base_currency = context.get_base_currency();
         let account_filter = input.into_account_filter()?;
-        let resolved = context
-            .portfolio_service()
-            .resolve_account_scope(&account_filter, &base_currency)
-            .map_err(|e| e.to_string())?;
-        let account_ids = holdings_account_ids(context.as_ref(), &resolved.account_ids)?;
+        let resolved = resolve_scope_for_purpose(
+            &account_filter,
+            &context,
+            valuation_purpose(include_liabilities),
+        )?;
+        let account_ids = &resolved.account_ids;
         if account_ids.is_empty() {
             Ok(Vec::new())
         } else if account_ids.len() == 1 {
@@ -463,7 +520,7 @@ pub async fn get_historical_valuations(
                 .valuation_service()
                 .get_historical_valuation_totals_for_accounts(
                     &resolved.scope_id,
-                    &account_ids,
+                    account_ids,
                     &resolved.base_currency,
                     from_date_opt,
                     to_date_opt,
@@ -482,12 +539,8 @@ pub async fn get_historical_valuations(
             .get_historical_valuations(&account_id, from_date_opt, to_date_opt)
             .map_err(|e| e.to_string())
     } else {
-        let base_currency = context.get_base_currency();
-        let resolved = context
-            .portfolio_service()
-            .resolve_account_scope(&AccountScope::All, &base_currency)
-            .map_err(|e| e.to_string())?;
-        let account_ids = holdings_account_ids(context.as_ref(), &resolved.account_ids)?;
+        let resolved = resolve_holdings_scope(&AccountScope::All, &context)?;
+        let account_ids = &resolved.account_ids;
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -495,7 +548,7 @@ pub async fn get_historical_valuations(
             .valuation_service()
             .get_historical_valuation_totals_for_accounts(
                 &resolved.scope_id,
-                &account_ids,
+                account_ids,
                 &resolved.base_currency,
                 from_date_opt,
                 to_date_opt,
@@ -520,10 +573,12 @@ pub async fn get_historical_valuations(
 pub async fn get_latest_valuations(
     state: ProfileAccess,
     account_ids: Vec<String>,
+    include_liabilities: Option<bool>,
 ) -> Result<Vec<DailyAccountValuation>, String> {
     let context = state.context()?;
     debug!("Get latest valuations for accounts: {:?}", account_ids);
 
+    let purpose = valuation_purpose(include_liabilities);
     let ids_to_process: Vec<String> = if account_ids.is_empty() {
         debug!("Input account_ids is empty, fetching active accounts for latest valuations.");
         let active_ids = context
@@ -531,11 +586,12 @@ pub async fn get_latest_valuations(
             .get_active_accounts()
             .map_err(|e| format!("Failed to fetch active accounts: {}", e))?
             .into_iter()
+            .filter(|acc| account_in_aggregate_scope(acc, purpose))
             .map(|acc| acc.id)
             .collect::<Vec<_>>();
-        holdings_account_ids(context.as_ref(), &active_ids)?
+        account_ids_for_purpose(context.as_ref(), &active_ids, purpose)?
     } else {
-        holdings_account_ids(context.as_ref(), &account_ids)?
+        account_ids_for_purpose(context.as_ref(), &account_ids, purpose)?
     };
 
     if ids_to_process.is_empty() {
@@ -571,7 +627,7 @@ pub async fn get_current_valuation(
         account_service.as_ref(),
         snapshot_service.as_ref(),
         asset_service.as_ref(),
-        quote_service.as_ref(),
+        quote_service,
         fx_service.as_ref(),
     );
 
@@ -596,7 +652,7 @@ pub async fn get_income_summary(
     debug!("Fetching income summary...");
     let account_ids: Vec<String> = if let Some(input) = filter {
         let af = input.into_account_filter()?;
-        let resolved = resolve_scope(&af, &context).await?;
+        let resolved = resolve_scope_for_purpose(&af, &context, AccountPurpose::Income)?;
         income_account_ids(&context, &resolved.account_ids)?
     } else {
         context
@@ -606,6 +662,7 @@ pub async fn get_income_summary(
             .into_iter()
             .filter(|account| {
                 account_supports_purpose(&account.account_type, AccountPurpose::Income)
+                    && account_in_aggregate_scope(account, AccountPurpose::Income)
             })
             .map(|account| account.id)
             .collect()
@@ -660,6 +717,7 @@ pub async fn calculate_accounts_simple_performance(
 /// return performance metrics for the item and also the cumulative performance metrics for all days.
 /// tracking_mode: Optional tracking mode for the account ("HOLDINGS" or "TRANSACTIONS")
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn calculate_performance_history(
     state: ProfileAccess,
     item_type: String,
@@ -667,6 +725,7 @@ pub async fn calculate_performance_history(
     start_date: Option<String>,
     end_date: Option<String>,
     tracking_mode: Option<String>,
+    reporting_currency: Option<ReportingCurrency>,
     filter: Option<AccountScopeInput>,
 ) -> Result<PerformanceResult, String> {
     let context = state.context()?;
@@ -696,15 +755,38 @@ pub async fn calculate_performance_history(
         "TRANSACTIONS" => Some(TrackingMode::Transactions),
         _ => None,
     });
+    // A benchmark with a scope replays that scope's deposits and withdrawals.
+    if item_type == "symbol" {
+        if let Some(filter) = filter {
+            // A scope that cannot be resolved has nothing to replay: the
+            // benchmark keeps its price return and withholds its
+            // money-weighted view.
+            let account_ids = match resolve_performance_scope_accounts(context.as_ref(), filter) {
+                Ok(scope) => scope.account_ids,
+                // The error text can carry account data: it stays out of the log.
+                Err(_) => {
+                    warn!("Benchmark scope not resolved; deposits not replayed");
+                    Vec::new()
+                }
+            };
+            return context
+                .performance_service()
+                .calculate_symbol_performance_replayed(
+                    &item_id,
+                    start_date_opt,
+                    end_date_opt,
+                    &account_ids,
+                )
+                .await
+                .map_err(|e| format!("Failed to calculate performance: {}", e));
+        }
+    }
     if let (true, Some(filter)) = (item_type == "account", filter) {
-        let base_currency = context.get_base_currency();
-        let account_filter = filter.into_account_filter()?;
-        let resolved = context
-            .portfolio_service()
-            .resolve_account_scope(&account_filter, &base_currency)
-            .map_err(|e| e.to_string())?;
-        let accounts_by_id = performance_accounts_by_id(context.as_ref(), &resolved.account_ids)?;
-        let account_ids = performance_account_ids_from_map(&accounts_by_id, &resolved.account_ids);
+        let ResolvedPerformanceScope {
+            resolved,
+            accounts_by_id,
+            account_ids,
+        } = resolve_performance_scope_accounts(context.as_ref(), filter)?;
         if account_ids.is_empty() {
             let mut result = empty_performance_metrics(
                 &resolved.scope_id,
@@ -760,6 +842,13 @@ pub async fn calculate_performance_history(
                     end_date_opt,
                 ));
             }
+            if reporting_currency == Some(ReportingCurrency::Account) {
+                return context
+                    .performance_service()
+                    .account_performance(&account, start_date_opt, end_date_opt, None)
+                    .await
+                    .map_err(|e| e.public_error().error_code);
+            }
             (Some(account.tracking_mode), Some(account.account_type))
         } else {
             (tracking_mode_opt, None)
@@ -780,6 +869,38 @@ pub async fn calculate_performance_history(
     }
 }
 
+/// The sales in an account scope after `start_date` up to and including
+/// `end_date`, the convention performance periods use.
+#[tauri::command]
+pub async fn get_realized_sales(
+    state: ProfileAccess,
+    filter: AccountScopeInput,
+    start_date: Option<String>,
+    end_date: Option<String>,
+) -> Result<RealizedSales, String> {
+    let context = state.context()?;
+    let parse = |date: Option<String>| {
+        date.map(|text| {
+            NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+                .map_err(|e| format!("Invalid date format '{}': {}", text, e))
+        })
+        .transpose()
+    };
+    let start = parse(start_date)?;
+    let end = parse(end_date)?;
+    let scope = resolve_performance_scope_accounts(context.as_ref(), filter)?;
+    context
+        .holdings_service()
+        .get_realized_sales(
+            &scope.account_ids,
+            &scope.resolved.base_currency,
+            start,
+            end,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Calculates performance summary for a given item (account or symbol) over a given date range.
 /// return performance metrics for the item.
 /// tracking_mode: Optional tracking mode for the account ("HOLDINGS" or "TRANSACTIONS")
@@ -792,6 +913,7 @@ pub async fn calculate_performance_summary(
     start_date: Option<String>,
     end_date: Option<String>,
     tracking_mode: Option<String>,
+    reporting_currency: Option<ReportingCurrency>,
     filter: Option<AccountScopeInput>,
     profile: Option<PerformanceSummaryProfile>,
 ) -> Result<PerformanceResult, String> {
@@ -830,7 +952,7 @@ pub async fn calculate_performance_summary(
         let account_filter = filter.into_account_filter()?;
         let resolved = context
             .portfolio_service()
-            .resolve_account_scope(&account_filter, &base_currency)
+            .resolve_performance_account_scope(&account_filter, &base_currency)
             .map_err(|e| e.to_string())?;
         let accounts_by_id = performance_accounts_by_id(context.as_ref(), &resolved.account_ids)?;
         let account_ids = performance_account_ids_from_map(&accounts_by_id, &resolved.account_ids);
@@ -902,6 +1024,13 @@ pub async fn calculate_performance_summary(
                     end_date_opt,
                 ));
             }
+            if reporting_currency == Some(ReportingCurrency::Account) {
+                return context
+                    .performance_service()
+                    .account_performance(&account, start_date_opt, end_date_opt, Some(profile))
+                    .await
+                    .map_err(|e| e.public_error().error_code);
+            }
             (Some(account.tracking_mode), Some(account.account_type))
         } else {
             (tracking_mode_opt, None)
@@ -969,6 +1098,7 @@ pub async fn get_performance_summaries(
         .into_iter()
         .map(|scope| PerformanceSummaryBatchScope {
             account_ids: scope.account_ids,
+            reporting_currency: scope.reporting_currency,
         })
         .collect();
     let batch = calculate_performance_summary_batch_for_accounts(
@@ -1037,35 +1167,6 @@ pub async fn get_performance_summaries(
     Ok(batch.results)
 }
 
-/// Input for a single holding when saving manual holdings
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HoldingInput {
-    /// For existing holdings, pass the known asset ID directly (preferred)
-    pub asset_id: Option<String>,
-    /// Symbol (e.g., "AAPL", "META.TO") - used when asset_id is not provided
-    pub symbol: String,
-    pub quantity: String,
-    pub currency: String,
-    pub average_cost: Option<String>,
-    /// Exchange MIC code for new holdings (e.g., "XNAS", "XTSE"). Used when asset_id is not provided.
-    pub exchange_mic: Option<String>,
-    /// Quote currency resolved during search/review (e.g., GBp)
-    pub quote_ccy: Option<String>,
-    /// Instrument type resolved during search/review (e.g., EQUITY, CRYPTO)
-    pub instrument_type: Option<String>,
-    /// Market data provider that resolved this holding, if selected.
-    pub provider_id: Option<String>,
-    /// Provider-native symbol/code selected by search/import.
-    pub provider_symbol: Option<String>,
-    /// Asset name for new custom assets
-    pub name: Option<String>,
-    /// Data source (e.g., "MANUAL" for custom assets) — sets quote mode to manual
-    pub data_source: Option<String>,
-    /// Asset kind (e.g., "INVESTMENT", "OTHER")
-    pub asset_kind: Option<String>,
-}
-
 /// Saves manual holdings for a HOLDINGS-mode account.
 /// Creates or updates a snapshot for the specified date with the given holdings and cash balances.
 /// Ensures assets and FX pairs are created before saving, following the same pattern as activities.
@@ -1074,7 +1175,7 @@ pub async fn save_manual_holdings(
     state: ProfileAccess,
     _handle: AppHandle,
     account_id: String,
-    holdings: Vec<HoldingInput>,
+    holdings: Vec<ManualHoldingEntry>,
     cash_balances: HashMap<String, String>,
     snapshot_date: Option<String>,
 ) -> Result<(), String> {
@@ -1092,83 +1193,30 @@ pub async fn save_manual_holdings(
         .get_account(&account_id)
         .map_err(|e| format!("Failed to get account: {}", e))?;
 
-    // Get base currency for FX pair registration
-    let base_currency = context.get_base_currency();
-
-    // Parse the snapshot date or use today in the configured user timezone.
-    let timezone = context.get_timezone();
-    let date = match snapshot_date {
-        Some(date_str) => chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-            .map_err(|e| format!("Invalid date format: {}", e))?,
-        None => user_today(parse_user_timezone_or_default(&timezone)),
-    };
-
-    let mut positions: Vec<ManualHoldingInput> = Vec::new();
-    for holding in holdings {
-        let quantity = holding
-            .quantity
-            .parse::<Decimal>()
-            .map_err(|e| format!("Invalid quantity for {}: {}", holding.symbol, e))?;
-
-        // Parse average cost if provided
-        let average_cost = match &holding.average_cost {
-            Some(cost_str) if !cost_str.is_empty() => cost_str
-                .parse::<Decimal>()
-                .map_err(|e| format!("Invalid average cost for {}: {}", holding.symbol, e))?,
-            _ => Decimal::ZERO,
-        };
-
-        positions.push(ManualHoldingInput {
-            asset_id: holding.asset_id,
-            symbol: holding.symbol,
-            exchange_mic: holding.exchange_mic,
-            quantity,
-            currency: holding.currency,
-            average_cost,
-            name: holding.name,
-            data_source: holding.data_source,
-            asset_kind: holding.asset_kind,
-            quote_ccy: holding.quote_ccy,
-            instrument_type: holding.instrument_type,
-            provider_id: holding.provider_id,
-            provider_symbol: holding.provider_symbol,
-        });
-    }
-
-    let mut cash_balances_input: Vec<CashBalanceInput> = Vec::new();
-    for (currency, amount_str) in cash_balances {
-        let amount = amount_str
-            .parse::<Decimal>()
-            .map_err(|e| format!("Invalid cash amount for {}: {}", currency, e))?;
-        cash_balances_input.push(CashBalanceInput { currency, amount });
-    }
-
-    let manual_snapshot_service = ManualSnapshotService::new(
+    let saved = ManualSnapshotService::new(
         context.asset_service(),
         context.fx_service(),
         context.snapshot_service(),
         context.quote_service(),
     )
-    .with_timezone(timezone);
-
-    let asset_ids = manual_snapshot_service
-        .save_manual_snapshot(ManualSnapshotRequest {
-            account_id: account_id.clone(),
-            account_currency: account.currency.clone(),
-            snapshot_date: date,
-            positions,
-            cash_balances: cash_balances_input,
-            base_currency: Some(base_currency.clone()),
-            source: SnapshotSource::ManualEntry,
-        })
-        .await
-        .map_err(|e| format!("Failed to save manual snapshot: {}", e))?;
+    .with_timezone(context.get_timezone())
+    .save_manual_holdings(
+        &account,
+        &context.get_base_currency(),
+        ManualHoldingsEntry {
+            holdings,
+            cash_balances,
+            snapshot_date,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     info!(
         "Saved manual holdings for account {} on date {} with {} assets",
         account_id,
-        date,
-        asset_ids.len()
+        saved.snapshot_date,
+        saved.asset_ids.len()
     );
 
     Ok(())
@@ -1655,7 +1703,10 @@ pub async fn delete_snapshot(
             snapshot_id
                 .as_deref()
                 .map(|id| snapshot.id == id)
-                .unwrap_or(snapshot.snapshot_date == date)
+                .unwrap_or(
+                    snapshot.snapshot_date == date
+                        && snapshot.source != SnapshotSource::Calculated.as_str(),
+                )
         })
         .ok_or_else(|| format!("No snapshot found for date {}", date))?;
 
@@ -1681,21 +1732,11 @@ pub async fn delete_snapshot(
     }
 
     // Delete via the service so snapshot deletion stays behind one entry point.
-    if let Some(snapshot_id) = snapshot_id.as_deref() {
-        context
-            .snapshot_service()
-            .delete_snapshot_for_account_by_id(&account_id, snapshot_id)
-            .await
-            .map_err(|e| format!("Failed to delete snapshot: {}", e))?;
-    } else if let Some(target_date) = target_date {
-        context
-            .snapshot_service()
-            .delete_snapshot_for_account(&account_id, &[target_date])
-            .await
-            .map_err(|e| format!("Failed to delete snapshot: {}", e))?;
-    } else {
-        return Err("snapshotId is required to delete a malformed snapshot".to_string());
-    }
+    context
+        .snapshot_service()
+        .delete_snapshot_for_account_by_id(&account_id, &snapshot.id)
+        .await
+        .map_err(|e| format!("Failed to delete snapshot: {}", e))?;
 
     info!(
         "Deleted {:?} snapshot for account {} on date {}",

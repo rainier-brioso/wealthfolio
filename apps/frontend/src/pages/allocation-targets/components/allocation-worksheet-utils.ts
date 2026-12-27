@@ -54,6 +54,8 @@ export interface WorksheetPosition {
   categoryExposures: PositionCategoryExposure[];
   accountHoldings: PositionAccountHolding[];
   isAdded: boolean;
+  /** Held without a market price, so its value is its cost, not a unit price to trade at. */
+  isUnpriced?: boolean;
 }
 
 type FormatAmount = ReturnType<typeof useAmountFormatting>["formatAmount"];
@@ -345,7 +347,6 @@ export function unitPriceMoved(now: number, calculatedWith: number): boolean {
   return Math.abs(now - calculatedWith) > Math.abs(calculatedWith) * PRICE_MOVE_THRESHOLD;
 }
 
-/** Cash not yet recorded, keyed by the account it would arrive in. */
 /** What one change places in each account: positive increases, negative reductions. */
 export interface RowPlacementLedger {
   byAccount: ReadonlyMap<string, number>;

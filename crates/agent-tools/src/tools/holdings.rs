@@ -7,6 +7,7 @@ use wealthfolio_core::accounts::{account_supports_purpose, AccountPurpose};
 use wealthfolio_core::assets::InstrumentType;
 use wealthfolio_core::holdings::Holding;
 
+use super::account_scope::portfolio_account_ids;
 use crate::constants::MAX_HOLDINGS;
 use crate::env::AgentEnvironment;
 use crate::scope::AgentScope;
@@ -52,7 +53,7 @@ pub struct HoldingDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_date: Option<String>,
     pub quantity: f64,
-    pub market_value_base: f64,
+    pub market_value_base: Option<f64>,
     pub cost_basis_base: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrealized_gain_base: Option<f64>,
@@ -67,11 +68,13 @@ pub struct HoldingDto {
     pub total_return_base: Option<f64>,
     /// Base-currency total return, including FX effects.
     pub total_return_pct: Option<f64>,
+    /// What the return percentages divide by: open cost plus the cost of what
+    /// was sold, each long or short side counted without its sign.
     pub return_basis_base: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day_change_base: Option<f64>,
     pub day_change_pct: Option<f64>,
-    pub weight: f64,
+    pub weight: Option<f64>,
     /// Portfolio base currency used by the monetary fields above.
     pub currency: String,
     /// The holding's own currency, used by the fields below.
@@ -79,7 +82,7 @@ pub struct HoldingDto {
     /// Latest unit price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
-    pub market_value_local: f64,
+    pub market_value_local: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_basis_local: Option<f64>,
     /// Rate converting `local_currency` into `currency`.
@@ -92,7 +95,7 @@ pub struct HoldingDto {
 #[serde(rename_all = "camelCase")]
 pub struct GetHoldingsOutput {
     pub holdings: Vec<HoldingDto>,
-    pub total_value: f64,
+    pub total_value: Option<f64>,
     pub currency: String,
     pub account_scope: String,
     /// View mode requested: "table", "treemap", or "both"
@@ -119,6 +122,24 @@ fn base_percentage(amount: Option<Decimal>, basis: Option<Decimal>) -> Option<f6
     }
 }
 
+/// Drops cash and caps the rest at `MAX_HOLDINGS`. Returns the uncapped count
+/// only when the cap removed holdings, and the base market value of every
+/// non-cash holding, including those past the cap.
+fn limit_holdings(holdings: Vec<Holding>) -> (Vec<Holding>, Option<usize>, Option<f64>) {
+    let mut kept: Vec<Holding> = holdings
+        .into_iter()
+        .filter(|h| h.holding_type != wealthfolio_core::holdings::HoldingType::Cash)
+        .collect();
+    let total_value: Option<f64> = kept
+        .iter()
+        .map(|h| h.market_value.base.and_then(|value| value.to_f64()))
+        .sum();
+    let original_count = kept.len();
+    kept.truncate(MAX_HOLDINGS);
+    let truncated = (original_count > kept.len()).then_some(original_count);
+    (kept, truncated, total_value)
+}
+
 fn holding_to_dto(h: Holding, account: String) -> HoldingDto {
     let (symbol, name) = h
         .instrument
@@ -138,11 +159,20 @@ fn holding_to_dto(h: Holding, account: String) -> HoldingDto {
         wealthfolio_core::holdings::HoldingType::AlternativeAsset => "AlternativeAsset",
     };
 
-    let cost_basis_base = h.cost_basis.as_ref().map(|value| value.base);
-    let return_basis_base = h.return_basis.as_ref().map(|value| value.base);
-    let unrealized_gain_base = h.unrealized_gain.as_ref().map(|value| value.base);
-    let total_gain_base = h.total_gain.as_ref().map(|value| value.base);
-    let total_return_base = h.total_return.as_ref().map(|value| value.base);
+    let cost_basis_base = h.cost_basis.as_ref().and_then(|value| value.base);
+    let gross_cost_base = h
+        .gross_cost_basis
+        .as_ref()
+        .or(h.cost_basis.as_ref())
+        .and_then(|value| value.base);
+    let return_basis_base = h
+        .gross_return_basis
+        .as_ref()
+        .or(h.return_basis.as_ref())
+        .and_then(|value| value.base);
+    let unrealized_gain_base = h.unrealized_gain.as_ref().and_then(|value| value.base);
+    let total_gain_base = h.total_gain.as_ref().and_then(|value| value.base);
+    let total_return_base = h.total_return.as_ref().and_then(|value| value.base);
 
     HoldingDto {
         account,
@@ -154,25 +184,37 @@ fn holding_to_dto(h: Holding, account: String) -> HoldingDto {
         holding_type: holding_type.to_string(),
         open_date: h.open_date.map(|d| d.date_naive().to_string()),
         quantity: h.quantity.to_f64().unwrap_or(0.0),
-        market_value_base: h.market_value.base.to_f64().unwrap_or(0.0),
+        market_value_base: h.market_value.base.and_then(|value| value.to_f64()),
         cost_basis_base: cost_basis_base.and_then(|value| value.to_f64()),
         unrealized_gain_base: unrealized_gain_base.and_then(|value| value.to_f64()),
-        unrealized_gain_pct: base_percentage(unrealized_gain_base, cost_basis_base),
-        realized_gain_base: h.realized_gain.as_ref().and_then(|v| v.base.to_f64()),
+        unrealized_gain_pct: base_percentage(unrealized_gain_base, gross_cost_base),
+        realized_gain_base: h
+            .realized_gain
+            .as_ref()
+            .and_then(|v| v.base.and_then(|value| value.to_f64())),
         total_gain_base: total_gain_base.and_then(|value| value.to_f64()),
         total_gain_pct: base_percentage(total_gain_base, return_basis_base),
-        income_base: h.income.as_ref().and_then(|v| v.base.to_f64()),
+        income_base: h
+            .income
+            .as_ref()
+            .and_then(|v| v.base.and_then(|value| value.to_f64())),
         total_return_base: total_return_base.and_then(|value| value.to_f64()),
         total_return_pct: base_percentage(total_return_base, return_basis_base),
         return_basis_base: return_basis_base.and_then(|value| value.to_f64()),
-        day_change_base: h.day_change.as_ref().and_then(|v| v.base.to_f64()),
+        day_change_base: h
+            .day_change
+            .as_ref()
+            .and_then(|v| v.base.and_then(|value| value.to_f64())),
         day_change_pct: h.day_change_pct.and_then(|d| d.to_f64()),
-        weight: h.weight.to_f64().unwrap_or(0.0),
+        weight: h.weight.and_then(|value| value.to_f64()),
         currency: h.base_currency,
         local_currency: h.local_currency,
         price: h.price.and_then(|p| p.to_f64()),
-        market_value_local: h.market_value.local.to_f64().unwrap_or(0.0),
-        cost_basis_local: h.cost_basis.as_ref().and_then(|v| v.local.to_f64()),
+        market_value_local: h.market_value.local.and_then(|value| value.to_f64()),
+        cost_basis_local: h
+            .cost_basis
+            .as_ref()
+            .and_then(|v| v.local.and_then(|value| value.to_f64())),
         fx_rate: h.fx_rate.and_then(|r| r.to_f64()),
     }
 }
@@ -184,7 +226,7 @@ impl AgentTool for GetHoldings {
     }
 
     fn description(&self) -> &'static str {
-        "Get portfolio holdings for an account or all accounts. Returns symbol, quantity, market value, cost basis, and gain/loss for each holding. Gain/loss amounts and percentages are expressed in the portfolio base currency and include FX effects. Excludes cash, so totalValue covers securities and alternative assets; use get_cash_balances for cash. Omit accountId for aggregate holdings across all accounts. Use viewMode to control display: 'treemap' for visual composition chart with daily performance, 'table' for detailed list, or 'both' to show both views."
+        "Get portfolio holdings for an account or all accounts. Returns symbol, quantity, market value, cost basis, and gain/loss for each holding. Gain/loss amounts and percentages are expressed in the portfolio base currency and include FX effects. Gains, returns and incomeBase are cumulative, not for a period: incomeBase is all income recorded for that asset in that account: dividends and interest plus notional distributions, net of returns of capital. For income over a period, use get_income. Returns at most 100 holdings; when more exist, truncated is true and originalCount gives the full count. Excludes cash, so totalValue covers securities and alternative assets; use get_cash_balances for cash. Omit accountId for aggregate holdings across all accounts. Use viewMode to control display: 'treemap' for visual composition chart with daily performance, 'table' for detailed list, or 'both' to show both views."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -239,17 +281,7 @@ impl AgentTool for GetHoldings {
                     .map_err(|e| AgentToolError::ExecutionFailed(e.to_string()))?
             }
         } else {
-            let accounts = env
-                .account_service()
-                .get_active_non_archived_accounts()
-                .map_err(|e| AgentToolError::ExecutionFailed(e.to_string()))?;
-            let account_ids: Vec<String> = accounts
-                .into_iter()
-                .filter(|account| {
-                    account_supports_purpose(&account.account_type, AccountPurpose::Holdings)
-                })
-                .map(|account| account.id)
-                .collect();
+            let account_ids = portfolio_account_ids(env.as_ref(), AccountPurpose::Holdings)?;
             env.holdings_service()
                 .get_holdings_for_accounts(&account_ids, &base_currency, "all")
                 .await
@@ -264,13 +296,10 @@ impl AgentTool for GetHoldings {
         let account_names: HashMap<String, String> =
             accounts.into_iter().map(|a| (a.id, a.name)).collect();
 
-        let original_count = holdings.len();
+        let (holdings, original_count, total_value) = limit_holdings(holdings);
 
-        // Convert to DTOs, filtering out cash positions, and apply limit
         let holdings_dto: Vec<HoldingDto> = holdings
             .into_iter()
-            .filter(|h| h.holding_type != wealthfolio_core::holdings::HoldingType::Cash)
-            .take(MAX_HOLDINGS)
             .map(|h| {
                 let account = account_names
                     .get(&h.account_id)
@@ -280,22 +309,14 @@ impl AgentTool for GetHoldings {
             })
             .collect();
 
-        let returned_count = holdings_dto.len();
-        let total_value: f64 = holdings_dto.iter().map(|h| h.market_value_base).sum();
-        let truncated = original_count > returned_count;
-
         let output = GetHoldingsOutput {
             holdings: holdings_dto,
             total_value,
             currency: base_currency,
             account_scope: account_id.unwrap_or("all").to_string(),
             view_mode: args.view_mode.clone(),
-            truncated: if truncated { Some(true) } else { None },
-            original_count: if truncated {
-                Some(original_count)
-            } else {
-                None
-            },
+            truncated: original_count.map(|_| true),
+            original_count,
         };
         Ok(AgentToolResult {
             content: serde_json::to_value(output)?,
@@ -305,7 +326,8 @@ impl AgentTool for GetHoldings {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_percentage, holding_to_dto};
+    use super::{base_percentage, holding_to_dto, limit_holdings};
+    use crate::constants::MAX_HOLDINGS;
     use chrono::NaiveDate;
     use rust_decimal::Decimal;
     use wealthfolio_core::assets::InstrumentType;
@@ -350,11 +372,9 @@ mod tests {
             contract_multiplier: Decimal::ONE,
             local_currency: "USD".to_string(),
             base_currency: "CAD".to_string(),
+            translate_observed_basis: false,
             fx_rate: None,
-            market_value: MonetaryValue {
-                local: Decimal::from(80),
-                base: Decimal::from(100),
-            },
+            market_value: MonetaryValue::new(Decimal::from(80), Decimal::from(100)),
             cost_basis: None,
             price: None,
             purchase_price: None,
@@ -368,14 +388,66 @@ mod tests {
             total_return: None,
             total_return_pct: None,
             return_basis: None,
+            gross_cost_basis: None,
+            gross_return_basis: None,
             day_change: None,
             day_change_pct: None,
             prev_close_value: None,
-            weight: Decimal::ZERO,
+            weight: Some(Decimal::ZERO),
             as_of_date: NaiveDate::from_ymd_opt(2026, 7, 13).unwrap(),
             metadata: None,
             source_account_ids: Vec::new(),
         }
+    }
+
+    fn securities(count: usize) -> Vec<Holding> {
+        (0..count)
+            .map(|i| Holding {
+                id: format!("holding-{i}"),
+                ..holding()
+            })
+            .collect()
+    }
+
+    fn cash() -> Holding {
+        Holding {
+            id: "cash".to_string(),
+            holding_type: HoldingType::Cash,
+            ..holding()
+        }
+    }
+
+    #[test]
+    fn limit_holdings_does_not_report_dropped_cash_as_truncation() {
+        let mut holdings = securities(3);
+        holdings.push(cash());
+
+        let (kept, original_count, total_value) = limit_holdings(holdings);
+
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|h| h.holding_type != HoldingType::Cash));
+        assert_eq!(original_count, None);
+        assert_eq!(total_value, Some(300.0));
+    }
+
+    #[test]
+    fn limit_holdings_reports_count_when_cap_cuts() {
+        let (kept, original_count, total_value) = limit_holdings(securities(MAX_HOLDINGS + 1));
+
+        assert_eq!(kept.len(), MAX_HOLDINGS);
+        assert_eq!(original_count, Some(MAX_HOLDINGS + 1));
+        assert_eq!(total_value, Some(100.0 * (MAX_HOLDINGS + 1) as f64));
+    }
+
+    #[test]
+    fn limit_holdings_leaves_cash_out_of_original_count() {
+        let mut holdings = securities(MAX_HOLDINGS + 1);
+        holdings.insert(0, cash());
+
+        let (kept, original_count, _) = limit_holdings(holdings);
+
+        assert_eq!(kept.len(), MAX_HOLDINGS);
+        assert_eq!(original_count, Some(MAX_HOLDINGS + 1));
     }
 
     #[test]
@@ -384,7 +456,7 @@ mod tests {
 
         let dto = holding_to_dto(holding, "Account".to_string());
 
-        assert_eq!(dto.market_value_base, 100.0);
+        assert_eq!(dto.market_value_base, Some(100.0));
         assert_eq!(dto.currency, "CAD");
     }
 
@@ -412,22 +484,10 @@ mod tests {
                 .unwrap()
                 .and_utc(),
         );
-        holding.cost_basis = Some(MonetaryValue {
-            local: Decimal::from(60),
-            base: Decimal::from(75),
-        });
-        holding.unrealized_gain = Some(MonetaryValue {
-            local: Decimal::from(20),
-            base: Decimal::from(25),
-        });
-        holding.realized_gain = Some(MonetaryValue {
-            local: Decimal::from(4),
-            base: Decimal::from(5),
-        });
-        holding.day_change = Some(MonetaryValue {
-            local: Decimal::from(-1),
-            base: Decimal::new(-125, 2),
-        });
+        holding.cost_basis = Some(MonetaryValue::new(Decimal::from(60), Decimal::from(75)));
+        holding.unrealized_gain = Some(MonetaryValue::new(Decimal::from(20), Decimal::from(25)));
+        holding.realized_gain = Some(MonetaryValue::new(Decimal::from(4), Decimal::from(5)));
+        holding.day_change = Some(MonetaryValue::new(Decimal::from(-1), Decimal::new(-125, 2)));
 
         let dto = holding_to_dto(holding, "Account".to_string());
 
@@ -436,7 +496,7 @@ mod tests {
         assert_eq!(dto.exchange_mic.as_deref(), Some("XNAS"));
         assert_eq!(dto.local_currency, "USD");
         assert_eq!(dto.price, Some(80.0));
-        assert_eq!(dto.market_value_local, 80.0);
+        assert_eq!(dto.market_value_local, Some(80.0));
         assert_eq!(dto.cost_basis_local, Some(60.0));
         assert_eq!(dto.fx_rate, Some(1.25));
         assert_eq!(dto.unrealized_gain_base, Some(25.0));

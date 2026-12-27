@@ -7,14 +7,13 @@
 
 use std::net::SocketAddr;
 
-use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
+use argon2::{Argon2, PasswordHasher};
 use axum::{
     body::{to_bytes, Body},
     extract::ConnectInfo,
     http::Request,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use rand::{rngs::OsRng, RngCore};
 use reqwest::header;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -81,14 +80,13 @@ async fn build_test_router(mcp_enabled: bool, audit_enabled: bool) -> (axum::Rou
         std::env::set_var("WF_DATA_DIR", "");
         std::env::set_var("WF_DB_PATH", tmp.path().join("test.db"));
         std::env::set_var("WF_SECRET_FILE", tmp.path().join("secrets.json"));
-        let salt = SaltString::generate(&mut OsRng);
         let password_hash = Argon2::default()
-            .hash_password(PASSWORD.as_bytes(), &salt)
+            .hash_password(PASSWORD.as_bytes())
             .unwrap()
             .to_string();
         std::env::set_var("WF_AUTH_PASSWORD_HASH", password_hash);
         let mut secret_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut secret_bytes);
+        rand::fill(&mut secret_bytes);
         std::env::set_var("WF_SECRET_KEY", BASE64.encode(secret_bytes));
         std::env::set_var("WF_CORS_ALLOW_ORIGINS", "http://localhost:3000");
         if mcp_enabled {
@@ -299,23 +297,26 @@ async fn mcp_pat_lifecycle() {
     .await;
     assert_eq!(status, 400);
 
-    // Unknown scopes are rejected.
-    let (status, _) = create_pat(
+    // Unknown scopes are rejected, with a code API clients can act on.
+    let (status, body) = create_pat(
         &server,
         &cookie,
         serde_json::json!({ "name": "bad scope", "scopes": ["accounts:read", "bogus:scope"] }),
     )
     .await;
     assert_eq!(status, 400);
+    assert_eq!(body["errorCode"], "AGENT_SCOPE_UNKNOWN", "{body}");
+    assert!(!body.to_string().contains("bogus"), "{body}");
 
     // activities:write without activities:draft is rejected (dependency).
-    let (status, _) = create_pat(
+    let (status, body) = create_pat(
         &server,
         &cookie,
         serde_json::json!({ "name": "write only", "scopes": ["activities:write"] }),
     )
     .await;
     assert_eq!(status, 400);
+    assert_eq!(body["errorCode"], "AGENT_SCOPE_DEPENDENCY", "{body}");
 
     // classification:write without classification:suggest is rejected (dependency).
     let (status, _) = create_pat(
@@ -331,6 +332,24 @@ async fn mcp_pat_lifecycle() {
         &server,
         &cookie,
         serde_json::json!({ "name": "quote write only", "scopes": ["market-data:write"] }),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // holdings:write without holdings:read is rejected (dependency).
+    let (status, _) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "holdings write only", "scopes": ["holdings:write"] }),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // accounts:write without accounts:read is rejected (dependency).
+    let (status, _) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "account write only", "scopes": ["accounts:write"] }),
     )
     .await;
     assert_eq!(status, 400);
@@ -356,8 +375,8 @@ async fn mcp_pat_lifecycle() {
         .collect();
     assert_eq!(
         tools.len(),
-        41,
-        "read-only catalog must expose 41 tools (including Spending reads and proposals): {names:?}"
+        54,
+        "read-only catalog must expose 54 tools (including Spending reads and proposals): {names:?}"
     );
 
     // (h) tools/call succeeds and writes an audit row (awaited before the
@@ -523,6 +542,8 @@ async fn mcp_write_scoped_token_sees_write_tools() {
             "spending:write",
             "budget:write",
             "market-data:write",
+            "accounts:write",
+            "holdings:write",
         ])
         .collect();
     let (status, created) = create_pat(
@@ -532,7 +553,7 @@ async fn mcp_write_scoped_token_sees_write_tools() {
     )
     .await;
     assert_eq!(status, 201);
-    assert_eq!(created["scopes"].as_array().unwrap().len(), 15);
+    assert_eq!(created["scopes"].as_array().unwrap().len(), 17);
     let pat = created["token"].as_str().unwrap().to_string();
 
     let session = mcp_initialize(&server, &pat).await;
@@ -549,8 +570,8 @@ async fn mcp_write_scoped_token_sees_write_tools() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         tools.len(),
-        69,
-        "full-scope token must see all 69 tools: {names:?}"
+        95,
+        "full-scope token must see all 95 tools: {names:?}"
     );
     for name in [
         "list_categorization_rules",
@@ -564,6 +585,14 @@ async fn mcp_write_scoped_token_sees_write_tools() {
         "commit_activity_updates",
         "prepare_activity_deletions",
         "commit_activity_deletions",
+        "prepare_account_change",
+        "commit_account_change",
+        "get_holdings_snapshots",
+        "prepare_holdings_snapshot",
+        "commit_holdings_snapshot",
+        "get_exchange_rates",
+        "prepare_alternative_asset",
+        "commit_alternative_asset",
     ] {
         assert!(names.contains(&name), "{name} visible");
     }
@@ -794,6 +823,801 @@ async fn mcp_call_tool(
     result["result"]["structuredContent"].clone()
 }
 
+#[tokio::test]
+async fn mcp_valuation_history_includes_inactive_accounts() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "history reader", "scopes": ["holdings:read"] }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap();
+    let session = mcp_initialize(&server, pat).await;
+
+    // Seed stored history directly so the read test does not depend on a
+    // background rebuild or market data.
+    let profile = api_post(
+        &server,
+        &cookie,
+        "profiles/get_profile_state",
+        serde_json::json!({}),
+    )
+    .await;
+    let db_path = server
+        ._tmp
+        .path()
+        .join("profiles")
+        .join(profile["session"]["profileId"].as_str().unwrap())
+        .join("app.db");
+    assert!(db_path.is_file());
+    let db = wealthfolio_storage_sqlite::db::DbAccess::plaintext(db_path.to_str().unwrap())
+        .connect_rusqlite()
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, name, currency, is_active, is_archived) VALUES
+            ('inactive', 'Inactive account', 'USD', false, false),
+            ('archived', 'Archived account', 'USD', false, true);
+         INSERT INTO daily_account_valuation (
+            id, account_id, valuation_date, account_currency, base_currency,
+            fx_rate_to_base, cash_balance, investment_market_value, total_value,
+            cost_basis, net_contribution, cash_balance_base, total_value_base
+         ) VALUES
+            ('inactive-history', 'inactive', '2026-04-01', 'USD', 'USD',
+             '1', '125', '0', '125', '0', '0', '125', '125'),
+            ('archived-history', 'archived', '2026-04-01', 'USD', 'USD',
+             '1', '50', '0', '50', '0', '0', '50', '50');",
+    )
+    .unwrap();
+
+    let result = mcp_call_tool(
+        &server,
+        pat,
+        &session,
+        "get_valuation_history",
+        serde_json::json!({ "startDate": "2026-04-01", "endDate": "2026-04-01" }),
+    )
+    .await;
+    let valuations = result["valuations"].as_array().unwrap();
+    assert_eq!(valuations.len(), 1, "{result}");
+    assert_eq!(valuations[0]["date"], "2026-04-01");
+    assert_eq!(valuations[0]["totalValue"], 125.0);
+}
+
+/// Portfolio-wide holdings, allocation and cash reads include an inactive
+/// account, as the app's screens do.
+#[tokio::test]
+async fn mcp_portfolio_reads_include_inactive_accounts() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (account, asset_id, fund_pat, fund_session) = fund_holding_session(&server, &cookie).await;
+    let account_id = account["id"].as_str().unwrap();
+    // Leave cash in the account, so the cash read has a balance to list.
+    api_post(
+        &server,
+        &cookie,
+        "activities",
+        serde_json::json!({
+            "accountId": account_id, "activityType": "DEPOSIT", "amount": "5",
+            "activityDate": "2026-07-27T12:00:00Z", "currency": "EUR"
+        }),
+    )
+    .await;
+    await_valuation(
+        &server,
+        &fund_pat,
+        &fund_session,
+        &account,
+        "2026-08-31",
+        25.0,
+    )
+    .await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "reader", "scopes": ["holdings:read", "accounts:read"] }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+    api_put(
+        &server,
+        &cookie,
+        &format!("accounts/{account_id}"),
+        serde_json::json!({
+            "id": account_id, "name": "Statement", "accountType": "SECURITIES",
+            "isDefault": false, "isActive": false, "trackingMode": "TRANSACTIONS"
+        }),
+    )
+    .await;
+
+    let holdings = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_holdings",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(
+        holdings["holdings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|holding| holding["assetId"] == asset_id.as_str()),
+        "{holdings}"
+    );
+
+    let allocation = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_asset_allocation",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(allocation["totalValue"], 25.0, "{allocation}");
+
+    let cash = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_cash_balances",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(
+        cash["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|summary| summary["accountId"] == account_id),
+        "{cash}"
+    );
+}
+
+/// The portfolio-wide cash read covers the accounts the app's cash view
+/// does. A credit card has no holdings calculation, so it reads as pending
+/// on its own; left in the portfolio-wide read, it hid the cash total.
+#[tokio::test]
+async fn mcp_cash_balances_leave_out_credit_cards() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let card = api_post(
+        &server,
+        &cookie,
+        "accounts",
+        serde_json::json!({
+            "name": "Card", "accountType": "CREDIT_CARD", "currency": "USD",
+            "isDefault": false, "isActive": true, "trackingMode": "TRANSACTIONS"
+        }),
+    )
+    .await;
+    let card_id = card["id"].as_str().unwrap();
+    api_post(
+        &server,
+        &cookie,
+        "activities",
+        serde_json::json!({
+            "accountId": card_id, "activityType": "WITHDRAWAL", "amount": "7",
+            "activityDate": "2026-07-27T12:00:00Z", "currency": "USD"
+        }),
+    )
+    .await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "reader", "scopes": ["accounts:read"] }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+
+    let alone = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_cash_balances",
+        serde_json::json!({ "accountId": card_id }),
+    )
+    .await;
+    assert_eq!(alone["accounts"][0]["accountId"], card_id, "{alone}");
+    assert_eq!(alone["accounts"][0]["status"], "pending", "{alone}");
+
+    let all = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_cash_balances",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(
+        !all["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|summary| summary["accountId"] == card_id),
+        "{all}"
+    );
+    assert!(all["grandTotalBase"].is_number(), "{all}");
+}
+
+/// #2534: an agent creates an account and updates it after a preview. A name
+/// clash and a credit card in HOLDINGS mode are refused, the currency is fixed
+/// after creation, and fields left out of an update keep their stored values.
+#[tokio::test]
+async fn mcp_creates_and_updates_accounts_after_a_preview() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let existing = create_eur_account(&server, &cookie, "Brokerage").await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({
+            "name": "account writer", "scopes": ["accounts:read", "accounts:write"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+
+    let clash = serde_json::json!({
+        "name": "brokerage", "accountType": "SECURITIES", "currency": "USD",
+        "trackingMode": "HOLDINGS", "group": "Retirement"
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_account_change",
+        clash.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], false, "{preview}");
+    assert_eq!(preview["nameClash"][0]["id"], existing["id"], "{preview}");
+    let blocked = mcp_call_tool(&server, &pat, &session, "commit_account_change", clash).await;
+    assert_eq!(blocked["committed"], false, "{blocked}");
+
+    let card = serde_json::json!({
+        "name": "Card", "accountType": "CREDIT_CARD", "currency": "EUR",
+        "trackingMode": "HOLDINGS"
+    });
+    let refused = mcp_call_tool(&server, &pat, &session, "commit_account_change", card).await;
+    assert_eq!(refused["committed"], false, "{refused}");
+
+    let create = serde_json::json!({
+        "name": "Retirement", "accountType": "SECURITIES", "currency": "USD",
+        "trackingMode": "HOLDINGS", "group": "Retirement", "accountNumber": "NL91ABNA0417164300"
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_account_change",
+        create.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], true, "{preview}");
+    assert_eq!(
+        preview["proposed"]["accountNumber"], "••••4300",
+        "{preview}"
+    );
+    let created = mcp_call_tool(&server, &pat, &session, "commit_account_change", create).await;
+    assert_eq!(created["committed"], true, "{created}");
+    let id = created["account"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["account"]["currency"], "USD", "{created}");
+    assert_eq!(created["account"]["trackingMode"], "HOLDINGS", "{created}");
+
+    let currency = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_account_change",
+        serde_json::json!({ "accountId": id, "currency": "EUR" }),
+    )
+    .await;
+    assert_eq!(currency["committed"], false, "{currency}");
+
+    let update = serde_json::json!({ "accountId": id, "name": "Pension", "hidden": true });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_account_change",
+        update.clone(),
+    )
+    .await;
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2, "{preview}");
+    let updated = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_account_change",
+        update.clone(),
+    )
+    .await;
+    assert_eq!(updated["committed"], true, "{updated}");
+    let again = mcp_call_tool(&server, &pat, &session, "commit_account_change", update).await;
+    assert_eq!(again["message"], "Nothing to change.", "{again}");
+
+    let accounts: serde_json::Value = server
+        .client
+        .get(format!("{}/api/v1/accounts", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stored = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(stored["name"], "Pension");
+    assert_eq!(stored["isActive"], false);
+    assert_eq!(stored["currency"], "USD");
+    assert_eq!(stored["group"], "Retirement");
+    assert_eq!(stored["accountNumber"], "NL91ABNA0417164300");
+    assert_eq!(stored["trackingMode"], "HOLDINGS");
+}
+
+/// #2468: an agent saves holdings snapshots for a HOLDINGS-mode account after a
+/// preview. A new hand-priced listing creates its asset, a later snapshot that
+/// leaves cash out carries it forward, a snapshot on a stored date replaces it
+/// (positions left out are removed), and a TRANSACTIONS-mode account is refused.
+#[tokio::test]
+async fn mcp_saves_holdings_snapshots_after_a_preview() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let account = api_post(
+        &server,
+        &cookie,
+        "accounts",
+        serde_json::json!({
+            "name": "Pension", "accountType": "SECURITIES", "currency": "USD",
+            "isDefault": false, "isActive": true, "trackingMode": "HOLDINGS"
+        }),
+    )
+    .await;
+    let transactions = create_eur_account(&server, &cookie, "Brokerage").await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({
+            "name": "snapshot writer", "scopes": ["holdings:read", "holdings:write"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+    let id = account["id"].as_str().unwrap();
+
+    let first = serde_json::json!({
+        "accountId": id, "date": "2026-01-31",
+        "positions": [{
+            "symbol": "PRIVCO", "name": "Private Co", "quoteCcy": "USD",
+            "instrumentType": "EQUITY", "quoteMode": "MANUAL",
+            "quantity": 10, "averageCost": "12.5"
+        }],
+        "cash": [{ "currency": "USD", "amount": "250.5" }]
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_holdings_snapshot",
+        first.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], true, "{preview}");
+    assert_eq!(preview["summary"]["added"], 1, "{preview}");
+    assert_eq!(preview["cash"]["source"], "entered", "{preview}");
+    // The hand-priced listing has no price yet: its average cost becomes one.
+    assert_eq!(preview["firstPrices"][0]["price"], "12.5", "{preview}");
+    let saved = mcp_call_tool(&server, &pat, &session, "commit_holdings_snapshot", first).await;
+    assert_eq!(saved["committed"], true, "{saved}");
+    let asset_id = saved["assetIds"][0].as_str().unwrap().to_string();
+
+    // The stored asset again by its listing is the same position, and a
+    // snapshot never changes a stored asset's quote mode.
+    for (positions, expected) in [
+        (
+            serde_json::json!([
+                { "assetId": asset_id, "quantity": 1 },
+                {
+                    "symbol": "PRIVCO", "quoteCcy": "USD", "instrumentType": "EQUITY",
+                    "quoteMode": "MANUAL", "quantity": 2
+                }
+            ]),
+            "listed twice",
+        ),
+        (
+            serde_json::json!([{ "assetId": asset_id, "quoteMode": "MARKET", "quantity": 1 }]),
+            "quoteMode",
+        ),
+        // Two new listings that save as one asset.
+        (
+            serde_json::json!([
+                { "symbol": "BTC", "quoteCcy": "USD", "instrumentType": "CRYPTO", "quantity": 1 },
+                { "symbol": "BTC-USD", "quoteCcy": "USD", "instrumentType": "CRYPTO", "quantity": 2 }
+            ]),
+            "listed twice",
+        ),
+    ] {
+        let refused = mcp_call_tool(
+            &server,
+            &pat,
+            &session,
+            "commit_holdings_snapshot",
+            serde_json::json!({ "accountId": id, "date": "2026-02-15", "positions": positions }),
+        )
+        .await;
+        assert_eq!(refused["committed"], false, "{refused}");
+        assert!(
+            refused["errors"].to_string().contains(expected),
+            "{expected}: {refused}"
+        );
+    }
+
+    // A later snapshot that leaves cash out keeps it.
+    let second = serde_json::json!({
+        "accountId": id, "date": "2026-02-28",
+        "positions": [{ "assetId": asset_id, "quantity": "12", "averageCost": 12.5 }]
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_holdings_snapshot",
+        second.clone(),
+    )
+    .await;
+    assert_eq!(preview["comparedWith"]["date"], "2026-01-31", "{preview}");
+    assert_eq!(preview["comparedWith"]["replaced"], false, "{preview}");
+    assert_eq!(preview["positions"][0]["outcome"], "changed", "{preview}");
+    assert_eq!(preview["positions"][0]["quantityBefore"], "10", "{preview}");
+    assert_eq!(preview["cash"]["source"], "carried_forward", "{preview}");
+    assert_eq!(preview["firstPrices"], serde_json::json!([]), "{preview}");
+    assert_eq!(preview["cash"]["after"][0]["amount"], "250.5", "{preview}");
+    let saved = mcp_call_tool(&server, &pat, &session, "commit_holdings_snapshot", second).await;
+    assert_eq!(saved["committed"], true, "{saved}");
+
+    let dates = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_holdings_snapshots",
+        serde_json::json!({ "accountId": id }),
+    )
+    .await;
+    assert_eq!(dates["snapshots"][0]["date"], "2026-02-28", "{dates}");
+    assert_eq!(dates["snapshots"][1]["date"], "2026-01-31", "{dates}");
+    let february = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_holdings_snapshots",
+        serde_json::json!({ "accountId": id, "date": "2026-02-28" }),
+    )
+    .await;
+    assert_eq!(
+        february["positions"][0]["assetId"],
+        asset_id.as_str(),
+        "{february}"
+    );
+    assert_eq!(february["positions"][0]["quantity"], "12", "{february}");
+    assert_eq!(february["cash"][0]["amount"], "250.5", "{february}");
+
+    // The same date again replaces it: positions left out are removed.
+    let replace = serde_json::json!({
+        "accountId": id, "date": "2026-02-28", "positions": [], "cash": []
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_holdings_snapshot",
+        replace.clone(),
+    )
+    .await;
+    assert_eq!(preview["comparedWith"]["replaced"], true, "{preview}");
+    assert_eq!(preview["summary"]["removed"], 1, "{preview}");
+    let saved = mcp_call_tool(&server, &pat, &session, "commit_holdings_snapshot", replace).await;
+    assert_eq!(saved["committed"], true, "{saved}");
+
+    let refused = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_holdings_snapshot",
+        serde_json::json!({
+            "accountId": transactions["id"], "date": "2026-01-31",
+            "positions": [{ "assetId": asset_id, "quantity": 1 }]
+        }),
+    )
+    .await;
+    assert_eq!(refused["committed"], false, "{refused}");
+    assert!(
+        refused["errors"][0].as_str().unwrap().contains("HOLDINGS"),
+        "{refused}"
+    );
+}
+
+/// An agent reads stored exchange rates: the latest ones, and a currency's
+/// rate into the base currency on a date. A pair without a stored rate is an
+/// error row, not a failed call; dates without currencies are refused.
+#[tokio::test]
+async fn mcp_reads_stored_exchange_rates() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "fx reader", "scopes": ["holdings:read"] }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+
+    let latest = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_exchange_rates",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(latest["rates"].is_array(), "{latest}");
+
+    let dated = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_exchange_rates",
+        serde_json::json!({ "currencies": ["zzz", "usd"], "dates": ["2026-01-15"], "to": "USD" }),
+    )
+    .await;
+    // The target currency itself is skipped; the unknown one has no rate.
+    assert_eq!(dated["count"], 1, "{dated}");
+    assert_eq!(dated["rates"][0]["from"], "ZZZ", "{dated}");
+    assert_eq!(dated["rates"][0]["to"], "USD", "{dated}");
+    assert!(dated["rates"][0]["rate"].is_null(), "{dated}");
+    assert!(dated["rates"][0]["error"].is_string(), "{dated}");
+
+    let error = mcp_call_tool_error(
+        &server,
+        &pat,
+        &session,
+        "get_exchange_rates",
+        serde_json::json!({ "dates": ["2026-01-15"] }),
+    )
+    .await;
+    assert!(error.contains("currencies"), "{error}");
+}
+
+/// A stored position whose cost is in another unit than its asset's quote
+/// (a GBP cost for a GBp-quoted asset) keeps that currency when a snapshot
+/// lists it again, and an equal quantity and cost show as unchanged.
+#[tokio::test]
+async fn mcp_snapshots_keep_a_stored_positions_cost_currency() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let account = api_post(
+        &server,
+        &cookie,
+        "accounts",
+        serde_json::json!({
+            "name": "ISA", "accountType": "SECURITIES", "currency": "GBP",
+            "isDefault": false, "isActive": true, "trackingMode": "HOLDINGS"
+        }),
+    )
+    .await;
+    let id = account["id"].as_str().unwrap();
+    let response = server
+        .client
+        .post(format!("{}/api/v1/snapshots", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&serde_json::json!({
+            "accountId": id, "snapshotDate": "2026-01-31", "cashBalances": {},
+            "holdings": [{
+                "symbol": "PRIVGB", "name": "Private GB", "quantity": "5",
+                "currency": "GBP", "quoteCcy": "GBp", "averageCost": "1.5",
+                "dataSource": "MANUAL", "assetKind": "OTHER"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({ "name": "snapshots", "scopes": ["holdings:read", "holdings:write"] }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+    let stored = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_holdings_snapshots",
+        serde_json::json!({ "accountId": id, "date": "2026-01-31" }),
+    )
+    .await;
+    assert_eq!(stored["positions"][0]["currency"], "GBP", "{stored}");
+    let asset_id = stored["positions"][0]["assetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let again = serde_json::json!({
+        "accountId": id, "date": "2026-02-28",
+        "positions": [{ "assetId": asset_id, "quantity": 5, "averageCost": 1.5 }]
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_holdings_snapshot",
+        again.clone(),
+    )
+    .await;
+    assert_eq!(preview["positions"][0]["outcome"], "unchanged", "{preview}");
+    assert_eq!(preview["positions"][0]["currency"], "GBP", "{preview}");
+    let saved = mcp_call_tool(&server, &pat, &session, "commit_holdings_snapshot", again).await;
+    assert_eq!(saved["committed"], true, "{saved}");
+    let february = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_holdings_snapshots",
+        serde_json::json!({ "accountId": id, "date": "2026-02-28" }),
+    )
+    .await;
+    assert_eq!(february["positions"][0]["currency"], "GBP", "{february}");
+}
+
+/// #1857: an agent creates a EUR mortgage in a USD-base profile after a
+/// preview, records 24 monthly balances in one quote import, and net worth
+/// counts the latest balance converted into USD. Loans with terms stay in the
+/// app; a repeated create is refused as a name clash.
+#[tokio::test]
+async fn mcp_creates_a_liability_and_records_its_dated_balances() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    disable_market_data_providers(&server, &cookie).await;
+    let response = server
+        .client
+        .put(format!("{}/api/v1/settings", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&serde_json::json!({ "baseCurrency": "USD" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({
+            "name": "liabilities",
+            "scopes": ["holdings:read", "holdings:write", "market-data:write"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+
+    let mortgage = serde_json::json!({
+        "kind": "LIABILITY", "name": "Mortgage", "currency": "EUR",
+        "currentValue": 300000, "valueDate": "2024-01-31", "subType": "mortgage"
+    });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_alternative_asset",
+        mortgage.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], true, "{preview}");
+    assert!(
+        preview["warnings"].to_string().contains("EUR/USD"),
+        "{preview}"
+    );
+    let created = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_alternative_asset",
+        mortgage.clone(),
+    )
+    .await;
+    assert_eq!(created["committed"], true, "{created}");
+    let asset_id = created["assetId"].as_str().unwrap().to_string();
+    let again = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_alternative_asset",
+        mortgage,
+    )
+    .await;
+    assert_eq!(again["committed"], false, "{again}");
+
+    // 24 month-end balances, 2024-02 to 2026-01, 1,000 lower each month.
+    let balances: Vec<serde_json::Value> = (0..24i32)
+        .map(|index| {
+            // Month index from 2024-01: the month after the balance's month.
+            let next = 2 + index;
+            let first_of_next = chrono::NaiveDate::from_ymd_opt(
+                2024 + next / 12,
+                u32::try_from(next % 12 + 1).unwrap(),
+                1,
+            )
+            .unwrap();
+            let month_end = first_of_next.pred_opt().unwrap();
+            serde_json::json!({
+                "assetId": asset_id, "date": month_end.to_string(),
+                "price": 299000 - index * 1000, "currency": "EUR"
+            })
+        })
+        .collect();
+    assert_eq!(balances[0]["date"], "2024-02-29");
+    assert_eq!(balances[23]["date"], "2026-01-31");
+    let imported = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_quote_import",
+        serde_json::json!({ "quotes": balances }),
+    )
+    .await;
+    assert_eq!(imported["committed"], true, "{imported}");
+    assert_eq!(imported["saved"], 24, "{imported}");
+
+    // With a EUR/USD rate, net worth converts the latest balance (276,000 EUR).
+    api_post(
+        &server,
+        &cookie,
+        "exchange-rates",
+        serde_json::json!({
+            "fromCurrency": "EUR", "toCurrency": "USD", "rate": "1.1", "source": "MANUAL"
+        }),
+    )
+    .await;
+    let net_worth: serde_json::Value = server
+        .client
+        .get(format!("{}/api/v1/net-worth", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let total = &net_worth["liabilities"]["total"];
+    let total = total
+        .as_f64()
+        .or_else(|| total.as_str().and_then(|value| value.parse().ok()))
+        .unwrap_or_else(|| panic!("{net_worth}"));
+    assert!((total - 303_600.0).abs() < 0.01, "{net_worth}");
+    assert_eq!(net_worth["currency"], "USD", "{net_worth}");
+}
+
 /// Mints a read/draft/write activity token and opens an MCP session.
 async fn activity_writer_session(server: &TestServer, cookie: &str) -> (String, String) {
     let (status, token) = create_pat(
@@ -976,6 +1800,138 @@ async fn mcp_writes_link_activities_to_newly_created_assets() {
     assert_eq!(created["created"]["assetId"], drafted[0]["assetId"]);
 }
 
+/// #3161: a draft names the pricing mode of the stored asset it matched, so
+/// committing it unchanged, alone or in a batch, leaves a manually priced asset
+/// manual and a market priced one on market prices.
+#[tokio::test]
+async fn mcp_activity_drafts_keep_a_stored_assets_pricing_mode() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    disable_market_data_providers(&server, &cookie).await;
+    let (status, token) = create_pat(
+        &server,
+        &cookie,
+        serde_json::json!({
+            "name": "activity drafter",
+            "scopes": [
+                "accounts:read", "activities:read", "activities:draft", "activities:write"
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let pat = token["token"].as_str().unwrap().to_string();
+    let session = mcp_initialize(&server, &pat).await;
+    create_eur_account(&server, &cookie, "Pricing modes").await;
+
+    // A symbol that matches no stored asset has no mode to keep.
+    let unknown = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "record_activity",
+        serde_json::json!({
+            "activityType": "BUY", "symbol": "ZZUNKNOWN", "activityDate": "2026-08-26",
+            "quantity": 3, "unitPrice": 128.0
+        }),
+    )
+    .await;
+    assert_eq!(unknown["draft"]["isCustomAsset"], true, "{unknown}");
+    assert_eq!(unknown["draft"]["pricingMode"], "MARKET", "{unknown}");
+
+    for (symbol, mic, mode) in [
+        ("ZZMANUAL", None, "MANUAL"),
+        ("ZZLISTED", Some("XPAR"), "MANUAL"),
+        ("ZZMARKET", Some("XPAR"), "MARKET"),
+    ] {
+        let asset = api_post(
+            &server,
+            &cookie,
+            "assets",
+            serde_json::json!({
+                "kind": "INVESTMENT", "name": format!("Synthetic {symbol}"),
+                "instrumentSymbol": symbol, "instrumentType": "EQUITY",
+                "instrumentExchangeMic": mic, "quoteCcy": "EUR", "quoteMode": mode
+            }),
+        )
+        .await;
+        let asset_id = asset["id"].as_str().unwrap();
+        let buy = |date: &str| {
+            serde_json::json!({
+                "activityType": "BUY", "symbol": symbol, "activityDate": date,
+                "quantity": 3, "unitPrice": 128.0
+            })
+        };
+
+        let single = mcp_call_tool(
+            &server,
+            &pat,
+            &session,
+            "record_activity",
+            buy("2026-08-26"),
+        )
+        .await;
+        assert_eq!(single["draft"]["assetId"], asset_id, "{single}");
+        assert_eq!(single["draft"]["pricingMode"], mode, "{single}");
+        let created = mcp_call_tool(
+            &server,
+            &pat,
+            &session,
+            "commit_activity_draft",
+            serde_json::json!({ "draft": single["draft"] }),
+        )
+        .await;
+        assert_eq!(created["created"]["assetId"], asset_id, "{created}");
+        let stored = stored_asset(&server, &cookie, asset_id).await;
+        assert_eq!(stored["quoteMode"], mode, "{stored}");
+
+        // A dividend carries the mode too, though it has no price to store.
+        let batch = mcp_call_tool(
+            &server,
+            &pat,
+            &session,
+            "record_activities",
+            serde_json::json!({ "activities": [
+                buy("2026-08-27"),
+                { "activityType": "DIVIDEND", "symbol": symbol,
+                  "activityDate": "2026-08-28", "amount": 5.0 }
+            ] }),
+        )
+        .await;
+        let drafts: Vec<_> = batch["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["draft"].clone())
+            .collect();
+        assert_eq!(drafts.len(), 2, "{batch}");
+        let committed = mcp_call_tool(
+            &server,
+            &pat,
+            &session,
+            "commit_activity_drafts",
+            serde_json::json!({ "drafts": drafts }),
+        )
+        .await;
+        assert_eq!(
+            committed["created"].as_array().unwrap().len(),
+            2,
+            "{committed}"
+        );
+        let stored = stored_asset(&server, &cookie, asset_id).await;
+        assert_eq!(stored["quoteMode"], mode, "{stored}");
+
+        // As with the activity form, only a manual asset takes the trade price
+        // as its price for the day.
+        let quote = effective_quote(&server, &cookie, asset_id, "2026-08-26").await;
+        if mode == "MANUAL" {
+            assert_eq!(quote["dataSource"], "MANUAL", "{quote}");
+        } else {
+            assert!(quote.is_null(), "{quote}");
+        }
+    }
+}
+
 /// When validation rejects a row, commit_activity_import must not import it
 /// (nor the rest of the batch) and report success. An unknown ticker that
 /// carries a quoteCcy passes the importer's lighter checks, so it used to be
@@ -1027,6 +1983,70 @@ async fn mcp_import_commits_nothing_when_a_row_fails_validation() {
     assert!(stored_activities(&server, &cookie, &account)
         .await
         .is_empty());
+}
+
+/// #2406: a zero-price BUY (a bonus allotment) was saved as a draft without a
+/// total while the import listed it as imported, so its units never counted.
+/// It now posts with a zero total, and a row that is still saved as a draft
+/// is reported as one, with its warning.
+#[tokio::test]
+async fn mcp_import_posts_free_buys_and_reports_draft_rows() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    disable_market_data_providers(&server, &cookie).await;
+    let (pat, session) = activity_writer_session(&server, &cookie).await;
+    let account = create_eur_account(&server, &cookie, "Allotments").await;
+    let row = |symbol: &str, fee: f64| {
+        serde_json::json!({
+            "accountId": account["id"], "activityType": "BUY", "date": "2026-07-27",
+            "symbol": symbol, "exchangeMic": "XPAR", "instrumentType": "EQUITY",
+            "quoteCcy": "EUR", "quoteMode": "MANUAL", "currency": "EUR",
+            "quantity": 3, "unitPrice": 0.0, "fee": fee
+        })
+    };
+    // A zero price with a fee is still a missing price, so it stays a draft.
+    let rows = serde_json::json!([row("ZZFREE", 0.0), row("ZZFEE", 1.0)]);
+
+    let committed = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "commit_activity_import",
+        serde_json::json!({ "activities": rows }),
+    )
+    .await;
+
+    assert_eq!(committed["summary"]["imported"], 2, "{committed}");
+    assert_eq!(committed["draft"], 1, "{committed}");
+    assert_eq!(
+        committed["financialRows"][0]["financialStatus"], "imported",
+        "{committed}"
+    );
+    assert_eq!(
+        committed["financialRows"][1]["financialStatus"], "draft",
+        "{committed}"
+    );
+    assert!(committed["financialRows"][1]["activityId"].is_string());
+    let drafts = committed["drafts"].as_array().unwrap();
+    assert_eq!(drafts.len(), 1, "{committed}");
+    assert_eq!(drafts[0]["symbol"], "ZZFEE");
+    assert!(
+        drafts[0]["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("draft")),
+        "{committed}"
+    );
+
+    let stored = stored_activities(&server, &cookie, &account).await;
+    let status = |symbol: &str| {
+        stored
+            .iter()
+            .find(|activity| activity["assetSymbol"] == symbol)
+            .map(|activity| activity["status"].clone())
+            .unwrap_or_else(|| panic!("{symbol} not stored: {stored:?}"))
+    };
+    assert_eq!(status("ZZFREE"), "POSTED", "{stored:?}");
+    assert_eq!(status("ZZFEE"), "DRAFT", "{stored:?}");
 }
 
 /// A row the check passes can still fail while being written: a split with a
@@ -1097,7 +2117,8 @@ async fn mcp_finds_links_and_unlinks_transfers() {
             "activities",
             serde_json::json!({
                 "accountId": account["id"], "activityType": activity_type,
-                "activityDate": date, "currency": "EUR", "amount": amount
+                "activityDate": date, "currency": "EUR", "amount": amount,
+                "description": format!("{activity_type} {amount}")
             }),
         )
     };
@@ -1136,6 +2157,11 @@ async fn mcp_finds_links_and_unlinks_transfers() {
         .find(|transfer| transfer["activity"]["id"] == out_id)
         .unwrap_or_else(|| panic!("{found}"));
     assert_eq!(outgoing["activity"]["accountName"], "Chequing");
+    assert_eq!(outgoing["activity"]["description"], "TRANSFER_OUT 100");
+    assert_eq!(
+        outgoing["candidates"][0]["activity"]["description"],
+        "TRANSFER_IN 100"
+    );
     assert_eq!(outgoing["linkState"], "needs_counterpart", "{outgoing}");
     assert_eq!(
         outgoing["candidates"][0]["activity"]["id"], in_id,
@@ -1428,6 +2454,100 @@ async fn convert_to_transfer_pairs_a_withdrawal_with_another_account() {
         "{created}"
     );
     assert_eq!(transfer_issue_legs(&server, &cookie).await, 0);
+}
+
+/// The Match transfers review over REST: a pair booked at the same
+/// millisecond is certain and links in one batch, which also clears the
+/// Health Center's report of both legs; a pair two days apart needs a look.
+#[tokio::test]
+async fn transfer_review_links_certain_pairs_in_one_batch() {
+    let server = spawn_server(false, false).await;
+    let cookie = login(&server).await;
+    disable_market_data_providers(&server, &cookie).await;
+    let tfsa = create_eur_account(&server, &cookie, "TFSA").await;
+    let rrsp = create_eur_account(&server, &cookie, "RRSP").await;
+    let transfer = |account: &serde_json::Value, activity_type: &str, date: &str, amount: &str| {
+        api_post(
+            &server,
+            &cookie,
+            "activities",
+            serde_json::json!({
+                "accountId": account["id"], "activityType": activity_type,
+                "activityDate": date, "currency": "EUR", "amount": amount
+            }),
+        )
+    };
+    let out_id =
+        transfer(&tfsa, "TRANSFER_OUT", "2026-04-01T14:05:09.123Z", "100").await["id"].clone();
+    let in_id =
+        transfer(&rrsp, "TRANSFER_IN", "2026-04-01T14:05:09.123Z", "100").await["id"].clone();
+    let late_out =
+        transfer(&tfsa, "TRANSFER_OUT", "2026-04-06T12:00:00Z", "250").await["id"].clone();
+    let late_in = transfer(&rrsp, "TRANSFER_IN", "2026-04-08T12:00:00Z", "250").await["id"].clone();
+    assert_eq!(transfer_issue_legs(&server, &cookie).await, 4);
+
+    let review = || async {
+        let response = server
+            .client
+            .get(format!("{}/api/v1/activities/transfer-review", server.base))
+            .header(header::COOKIE, format!("wf_session={cookie}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        response.json::<serde_json::Value>().await.unwrap()
+    };
+    let before = review().await;
+    let certain = before["certain"].as_array().unwrap();
+    assert_eq!(certain.len(), 1, "{before}");
+    let pair = [
+        certain[0]["activity"]["id"].clone(),
+        certain[0]["candidates"][0]["activity"]["id"].clone(),
+    ];
+    assert!(pair.contains(&out_id) && pair.contains(&in_id), "{before}");
+    assert_eq!(certain[0]["candidates"][0]["confidence"], "high");
+    assert!(certain[0]["candidates"][0]["reasonCodes"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("same_time")));
+    // The later pair is each other's best match, so it shares one row.
+    let needs_review = before["needsReview"].as_array().unwrap();
+    assert_eq!(needs_review.len(), 1, "{before}");
+    assert_eq!(needs_review[0]["activity"]["id"], late_in, "{before}");
+    assert_eq!(
+        needs_review[0]["candidates"][0]["activity"]["id"], late_out,
+        "{before}"
+    );
+    assert_eq!(
+        needs_review[0]["candidates"][0]["warningCodes"][0],
+        serde_json::json!({ "code": "dates_differ", "days": 2 })
+    );
+
+    let linked = api_post(
+        &server,
+        &cookie,
+        "activities/link-pairs",
+        serde_json::json!({ "pairs": [
+            { "activityAId": pair[0], "activityBId": pair[1] },
+            { "activityAId": late_out, "activityBId": "missing" }
+        ]}),
+    )
+    .await;
+    assert_eq!(linked["linked"][0]["transferOutId"], out_id, "{linked}");
+    assert_eq!(linked["linked"][0]["transferInId"], in_id, "{linked}");
+    assert_eq!(linked["errors"][0]["index"], 1, "{linked}");
+
+    let after = review().await;
+    assert!(after["certain"].as_array().unwrap().is_empty(), "{after}");
+    assert_eq!(after["needsReview"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(transfer_issue_legs(&server, &cookie).await, 2);
+    // Like a manual link, so later broker updates leave the pair alone.
+    let stored = stored_activities(&server, &cookie, &tfsa).await;
+    let linked_out = stored
+        .iter()
+        .find(|activity| activity["id"] == out_id)
+        .unwrap_or_else(|| panic!("{stored:?}"));
+    assert_eq!(linked_out["isUserModified"], true, "{linked_out}");
 }
 
 #[tokio::test]
@@ -1897,6 +3017,340 @@ async fn mcp_quote_import_saves_reviewed_prices_and_revalues() {
         assert_eq!(effective["dataSource"], "MANUAL", "{effective}");
         assert_eq!(effective["close"], close, "{effective}");
     }
+}
+
+/// Track 2 reads: an agent finds an asset by symbol, sees its quote mode,
+/// currency, stored quote sources and holding accounts, reads its stored
+/// quotes, and lists providers without custom provider URLs or headers.
+#[tokio::test]
+async fn mcp_reads_asset_market_data_without_provider_secrets() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (account, asset_id, pat, session) = fund_holding_session(&server, &cookie).await;
+    store_provider_quote(&server, &cookie, &asset_id, "2026-09-30", 13.0).await;
+    // A provider row on the purchase day, stored in another currency: it loses
+    // the day to the manual quote but must still show.
+    let response = server
+        .client
+        .put(format!(
+            "{}/api/v1/market-data/quotes/{asset_id}",
+            server.base
+        ))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&serde_json::json!({
+            "id": format!("{asset_id}_2026-07-27_YAHOO"), "assetId": asset_id,
+            "timestamp": "2026-07-27T12:00:00Z", "open": 11.0, "high": 11.0, "low": 11.0,
+            "close": 11.0, "adjclose": 11.0, "volume": 0, "currency": "USD",
+            "dataSource": "YAHOO", "createdAt": "2026-10-01T00:00:00Z", "notes": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    api_post(
+        &server,
+        &cookie,
+        "custom-providers",
+        serde_json::json!({
+            "code": "my-feed", "name": "My feed", "priority": 5,
+            "sources": [{
+                "kind": "latest", "format": "json",
+                "url": "https://prices.example/q?symbol={SYMBOL}&apikey=SECRET-KEY-123",
+                "pricePath": "$.price", "headers": "{\"Authorization\":\"Bearer SECRET-HEADER\"}"
+            }]
+        }),
+    )
+    .await;
+
+    let found = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_asset",
+        serde_json::json!({ "query": "zzfund" }),
+    )
+    .await;
+    assert_eq!(found["matchedBy"], "symbol", "{found}");
+    assert_eq!(found["asset"]["assetId"], asset_id.as_str(), "{found}");
+    assert_eq!(found["asset"]["quoteMode"], "MANUAL", "{found}");
+    assert_eq!(found["asset"]["quoteCurrency"], "EUR", "{found}");
+    assert_eq!(found["latestQuote"]["date"], "2026-09-30", "{found}");
+    assert_eq!(found["latestQuote"]["source"], "YAHOO", "{found}");
+    assert_eq!(
+        found["quoteSources"],
+        serde_json::json!([
+            { "source": "MANUAL", "currency": "EUR", "count": 1,
+              "firstDate": "2026-07-27", "lastDate": "2026-07-27" },
+            { "source": "YAHOO", "currency": "EUR", "count": 1,
+              "firstDate": "2026-09-30", "lastDate": "2026-09-30" },
+            { "source": "YAHOO", "currency": "USD", "count": 1,
+              "firstDate": "2026-07-27", "lastDate": "2026-07-27" }
+        ]),
+        "{found}"
+    );
+    assert_eq!(
+        found["holdings"],
+        serde_json::json!([
+            { "accountId": account["id"], "accountName": "Statement", "quantity": 2.0 }
+        ]),
+        "{found}"
+    );
+    let by_id = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_asset",
+        serde_json::json!({ "assetId": asset_id }),
+    )
+    .await;
+    assert_eq!(by_id["asset"], found["asset"], "{by_id}");
+
+    let history = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_quote_history",
+        serde_json::json!({ "assetId": asset_id, "startDate": "2026-07-01", "endDate": "2026-10-01" }),
+    )
+    .await;
+    assert_eq!(history["totalCount"], 3, "{history}");
+    assert_eq!(history["truncated"], false, "{history}");
+    assert_eq!(history["quotes"][0]["date"], "2026-09-30", "{history}");
+    assert_eq!(history["quotes"][0]["close"], 13.0, "{history}");
+    assert_eq!(history["quotes"][1]["source"], "MANUAL", "{history}");
+    let capped = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_quote_history",
+        serde_json::json!({
+            "assetId": asset_id, "startDate": "2026-07-01", "endDate": "2026-10-01",
+            "source": "manual", "limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(capped["quotes"].as_array().unwrap().len(), 1, "{capped}");
+    assert_eq!(capped["quotes"][0]["date"], "2026-07-27", "{capped}");
+    let yahoo = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_quote_history",
+        serde_json::json!({
+            "assetId": asset_id, "startDate": "2026-07-01", "endDate": "2026-10-01",
+            "source": "YAHOO"
+        }),
+    )
+    .await;
+    assert_eq!(yahoo["totalCount"], 2, "{yahoo}");
+    assert_eq!(yahoo["quotes"][1]["currency"], "USD", "{yahoo}");
+    let truncated = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_quote_history",
+        serde_json::json!({
+            "assetId": asset_id, "startDate": "2026-07-01", "endDate": "2026-10-01",
+            "source": "YAHOO", "limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(
+        truncated["quotes"].as_array().unwrap().len(),
+        1,
+        "{truncated}"
+    );
+    assert_eq!(truncated["quotes"][0]["date"], "2026-09-30", "{truncated}");
+    assert_eq!(truncated["totalCount"], 2, "{truncated}");
+    assert_eq!(truncated["truncated"], true, "{truncated}");
+
+    let providers = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "get_market_data_providers",
+        serde_json::json!({}),
+    )
+    .await;
+    let text = providers.to_string();
+    assert!(!text.contains("SECRET"), "{text}");
+    assert!(!text.contains("prices.example"), "{text}");
+    let list = providers["providers"].as_array().unwrap();
+    let custom = list
+        .iter()
+        .find(|p| p["id"] == "CUSTOM:my-feed")
+        .unwrap_or_else(|| panic!("{providers}"));
+    assert_eq!(custom["providerType"], "custom", "{custom}");
+    assert_eq!(
+        custom["sourceKinds"],
+        serde_json::json!(["latest"]),
+        "{custom}"
+    );
+    assert!(list.iter().any(|p| p["id"] == "YAHOO"), "{providers}");
+    assert!(
+        list.iter().all(|p| p["id"] != "CUSTOM_SCRAPER"),
+        "{providers}"
+    );
+}
+
+/// `refresh_market_data` queues the app's sync job, refuses to replace the
+/// history of a manually priced asset, and keeps stored quotes when the
+/// replacement fetch fails (every provider is disabled here, so no request
+/// leaves the test).
+#[tokio::test]
+async fn mcp_refresh_queues_jobs_and_keeps_quotes_when_a_replace_fails() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (_account, manual_id, pat, session) = fund_holding_session(&server, &cookie).await;
+    let market = api_post(
+        &server,
+        &cookie,
+        "assets",
+        serde_json::json!({
+            "kind": "INVESTMENT", "name": "Listed fund", "instrumentSymbol": "ZZLIST",
+            "instrumentType": "EQUITY", "quoteCcy": "EUR", "quoteMode": "MARKET"
+        }),
+    )
+    .await;
+    let market_id = market["id"].as_str().unwrap().to_string();
+    store_provider_quote(&server, &cookie, &market_id, "2026-09-30", 13.0).await;
+
+    let queued = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "refresh_market_data",
+        serde_json::json!({ "mode": "recent", "assetIds": [market_id], "days": 5 }),
+    )
+    .await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["days"], 5, "{queued}");
+
+    let refused = mcp_call_tool_error(
+        &server,
+        &pat,
+        &session,
+        "refresh_market_data",
+        serde_json::json!({ "mode": "replace", "assetIds": [manual_id] }),
+    )
+    .await;
+    assert!(refused.contains("manual quotes"), "{refused}");
+
+    let failed = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "refresh_market_data",
+        serde_json::json!({ "mode": "replace", "assetIds": [market_id] }),
+    )
+    .await;
+    assert_eq!(failed["status"], "done", "{failed}");
+    assert_eq!(failed["recalculation"], "none", "{failed}");
+    assert_eq!(
+        failed["errors"][0]["assetId"],
+        market_id.as_str(),
+        "{failed}"
+    );
+    let kept = effective_quote(&server, &cookie, &market_id, "2026-09-30").await;
+    assert_eq!(kept["close"], 13.0, "{kept}");
+}
+
+async fn stored_asset(server: &TestServer, cookie: &str, asset_id: &str) -> serde_json::Value {
+    let assets: Vec<serde_json::Value> = server
+        .client
+        .get(format!("{}/api/v1/assets", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assets
+        .into_iter()
+        .find(|asset| asset["id"] == asset_id)
+        .unwrap_or_else(|| panic!("asset {asset_id} not stored"))
+}
+
+/// #2467 on real storage: an agent changes only a manually priced asset's
+/// quote currency. Name, display code, notes, quote mode and provider config
+/// survive, the manual quote stays, no provider is asked, and a listing that
+/// another asset already has is shown as a conflict and refused.
+#[tokio::test]
+async fn mcp_asset_update_keeps_omitted_fields_and_refuses_a_taken_listing() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (_account, asset_id, pat, session) = fund_holding_session(&server, &cookie).await;
+    let provider_config = serde_json::json!({
+        "preferred_provider": "YAHOO",
+        "overrides": { "YAHOO": { "type": "equity_symbol", "symbol": "ZZFUND.L" } }
+    });
+    api_put(
+        &server,
+        &cookie,
+        &format!("assets/profile/{asset_id}"),
+        serde_json::json!({
+            "name": "Statement fund", "displayCode": "ZZFUND", "notes": "from the statement",
+            "quoteMode": "MANUAL", "quoteCcy": "EUR", "providerConfig": provider_config
+        }),
+    )
+    .await;
+
+    let args = serde_json::json!({ "assetId": asset_id, "quoteCurrency": "USD" });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_asset_update",
+        args.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], true, "{preview}");
+    assert_eq!(preview["replaceHistory"], false, "{preview}");
+    assert!(preview.get("providerCheck").is_none(), "{preview}");
+    assert_eq!(preview["holdings"][0]["quantity"], 2.0, "{preview}");
+    assert_eq!(preview["quoteSources"][0]["source"], "MANUAL", "{preview}");
+    let committed = mcp_call_tool(&server, &pat, &session, "commit_asset_update", args).await;
+    assert_eq!(committed["committed"], true, "{committed}");
+
+    let stored = stored_asset(&server, &cookie, &asset_id).await;
+    assert_eq!(stored["quoteCcy"], "USD", "{stored}");
+    assert_eq!(stored["name"], "Statement fund", "{stored}");
+    assert_eq!(stored["displayCode"], "ZZFUND", "{stored}");
+    assert_eq!(stored["notes"], "from the statement", "{stored}");
+    assert_eq!(stored["quoteMode"], "MANUAL", "{stored}");
+    assert_eq!(stored["providerConfig"], provider_config, "{stored}");
+    assert_eq!(
+        effective_quote(&server, &cookie, &asset_id, "2026-07-27").await["dataSource"],
+        "MANUAL"
+    );
+
+    let twin = api_post(
+        &server,
+        &cookie,
+        "assets",
+        serde_json::json!({
+            "kind": "INVESTMENT", "name": "Statement fund (London)", "instrumentSymbol": "ZZFUND",
+            "instrumentExchangeMic": "XLON", "instrumentType": "EQUITY", "quoteCcy": "GBp",
+            "quoteMode": "MANUAL"
+        }),
+    )
+    .await;
+    let taken =
+        serde_json::json!({ "assetId": asset_id, "exchangeMic": "XLON", "quoteCurrency": "GBp" });
+    let preview = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "prepare_asset_update",
+        taken.clone(),
+    )
+    .await;
+    assert_eq!(preview["ready"], false, "{preview}");
+    assert_eq!(preview["conflict"]["assetId"], twin["id"], "{preview}");
+    let refused = mcp_call_tool(&server, &pat, &session, "commit_asset_update", taken).await;
+    assert_eq!(refused["committed"], false, "{refused}");
+    assert!(stored_asset(&server, &cookie, &asset_id).await["instrumentExchangeMic"].is_null());
 }
 
 /// The quote CSV import handlers no longer queue their own recalculation:
@@ -3304,7 +4758,7 @@ async fn mcp_category_save_rolls_back_assignments_and_split_clearing() {
     for (invalid, reason) in [
         (
             serde_json::json!({"activityId": "missing-activity", "taxonomyId": "spending_categories", "categoryId": first}),
-            "Record not found",
+            "Activity not found",
         ),
         (
             serde_json::json!({"activityId": activities[1]["id"], "taxonomyId": "income_sources", "categoryId": income}),
@@ -3945,6 +5399,13 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
             .connect_rusqlite()
             .unwrap();
         db.execute("INSERT INTO budget_groups (id,name,key,is_system) VALUES ('custom','My custom group','custom',0)", []).unwrap();
+        let other_id = db
+            .query_row(
+                "SELECT id FROM budget_groups WHERE key = 'other'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
         db.execute(&format!("DELETE FROM budget_groups WHERE {missing}"), [])
             .unwrap();
         let count = || {
@@ -3958,6 +5419,16 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
         };
         let before = count();
         let outbox_before = budget_outbox();
+        let mut expected_ids = db
+            .prepare("SELECT id FROM budget_groups")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()
+            .unwrap();
+        // Reads synthesize only the required fallback, preserving the absence
+        // of optional defaults and the identities of persisted groups.
+        expected_ids.insert(other_id.clone());
         let read = mcp_call_tool(
             &server,
             pat,
@@ -3967,14 +5438,21 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
         )
         .await;
         let groups = read["budget"]["state"]["groups"].as_array().unwrap();
-        assert_eq!(groups.len(), 7);
+        assert_eq!(groups.len(), expected_ids.len());
+        assert!(groups.iter().any(|group| {
+            group["id"].as_str() == Some(other_id.as_str()) && group["key"] == "other"
+        }));
         assert!(groups
             .iter()
             .any(|group| group["id"] == "custom" && group["name"] == "My custom group"));
-        let expected_ids = groups
+        let actual_ids = groups
             .iter()
             .map(|group| group["id"].as_str().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "deleted optional defaults stay absent"
+        );
         assert_eq!(count(), before, "agent read must not seed groups");
         assert_eq!(
             budget_outbox(),
@@ -3988,12 +5466,21 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
             .iter()
             .map(|group| group["group"]["id"].as_str().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
-        // Native Insight deliberately omits the Savings group from its
-        // consumption breakdown; preserve that accounting presentation.
-        let consumption_ids = groups
+        // Native Insight leaves out a group that lists only savings
+        // categories, whatever its key: it holds no consumption to show.
+        let consumption_ids = read["budget"]["computed"]["groupRows"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|group| group["key"] != "savings")
-            .map(|group| group["id"].as_str().unwrap().to_string())
+            .filter(|row| {
+                let categories = row["categories"].as_array().unwrap();
+                categories.is_empty()
+                    || row["buffer"].as_f64() != Some(0.0)
+                    || categories
+                        .iter()
+                        .any(|c| c["taxonomyId"] != "savings_categories")
+            })
+            .map(|row| row["group"]["id"].as_str().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
             insight_ids, consumption_ids,
@@ -4013,7 +5500,7 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
         );
         assert_eq!(count(), before, "addon snapshot read stays pure");
         assert_eq!(budget_outbox(), outbox_before);
-        // The native screen deliberately retains its existing initialization lifecycle.
+        // Ordinary reads materialize Other without recreating optional defaults.
         let native = category_api_get(&server, &cookie, "spending/budget?periodKey=default").await;
         let native_ids = native["state"]["groups"]
             .as_array()
@@ -4026,7 +5513,7 @@ async fn agent_budget_reads_are_pure_and_share_missing_group_resolution_with_ins
             native["computed"]["totals"],
             read["budget"]["computed"]["totals"]
         );
-        assert_eq!(count(), 7, "native budget read still seeds missing groups");
+        assert_eq!(count(), before + 1, "native budget read repairs only Other");
     }
 }
 
@@ -5139,6 +6626,320 @@ async fn reviewed_external_transfer_edit_is_atomic_and_preserves_the_other_legs_
 }
 
 #[tokio::test]
+async fn retyping_a_linked_transfer_leg_unlinks_the_pair_in_the_same_write() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (cash, _, _, _, _) = category_save_fixture(&server, &cookie).await;
+    let destination = create_eur_account(&server, &cookie, "Retype destination").await;
+    let outgoing = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":cash["id"],"activityType":"TRANSFER_OUT","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50"})).await;
+    let incoming = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":destination["id"],"activityType":"TRANSFER_IN","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50"})).await;
+    let (pat, session) = activity_writer_session(&server, &cookie).await;
+    let link = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "link_transfer_activities",
+        serde_json::json!({"pairs":[{"activityAId":outgoing["id"],"activityBId":incoming["id"]}]}),
+    )
+    .await;
+    assert_eq!(link["errors"], serde_json::json!([]));
+    let profile = api_post(
+        &server,
+        &cookie,
+        "profiles/get_profile_state",
+        serde_json::json!({}),
+    )
+    .await;
+    let path = server
+        ._tmp
+        .path()
+        .join("profiles")
+        .join(profile["session"]["profileId"].as_str().unwrap())
+        .join("app.db");
+    let db = wealthfolio_storage_sqlite::db::DbAccess::plaintext(path.to_str().unwrap())
+        .connect_rusqlite()
+        .unwrap();
+    let stored = |row: &serde_json::Value| -> (String, Option<String>, serde_json::Value) {
+        db.query_row(
+            "SELECT activity_type, source_group_id, metadata FROM activities WHERE id=?1",
+            [row["id"].as_str().unwrap()],
+            |r| {
+                let metadata: Option<String> = r.get(2)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    metadata
+                        .and_then(|m| serde_json::from_str(&m).ok())
+                        .unwrap_or(serde_json::Value::Null),
+                ))
+            },
+        )
+        .unwrap()
+    };
+
+    // Without the paired unlink the type change is refused and the pair stays.
+    let mut update = serde_json::json!({"id":outgoing["id"],"accountId":cash["id"],"activityType":"WITHDRAWAL","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50","metadata":"{\"flow\":{}}"});
+    let response = server
+        .client
+        .put(format!("{}/api/v1/activities", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert!(stored(&outgoing).1.is_some());
+    assert!(stored(&incoming).1.is_some());
+
+    // A type the save refuses leaves the pair linked: the unlink is part of it.
+    let refused = serde_json::json!({"id":outgoing["id"],"accountId":cash["id"],"activityType":"BUY","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50","unlinkTransferPairId":incoming["id"],"metadata":"{\"flow\":{}}"});
+    let response = server
+        .client
+        .put(format!("{}/api/v1/activities", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&refused)
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert!(stored(&outgoing).1.is_some());
+    assert!(stored(&incoming).1.is_some());
+    assert_eq!(stored(&outgoing).0, "TRANSFER_OUT");
+
+    update["unlinkTransferPairId"] = incoming["id"].clone();
+    let review = api_post(
+        &server,
+        &cookie,
+        "activities/split-effects",
+        serde_json::json!([update.clone()]),
+    )
+    .await;
+    update["splitReview"] = review[0].clone();
+
+    // The editor saw another link group (the pair was linked again since):
+    // the save is refused in the writing transaction and the pair stays.
+    let opened_group = stored(&outgoing).1.unwrap();
+    update["unlinkTransferGroupId"] = serde_json::json!("an-earlier-group");
+    let response = server
+        .client
+        .put(format!("{}/api/v1/activities", server.base))
+        .header(header::COOKIE, format!("wf_session={cookie}"))
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert!(stored(&outgoing).1.is_some());
+    assert_eq!(stored(&outgoing).0, "TRANSFER_OUT");
+
+    update["unlinkTransferGroupId"] = serde_json::json!(opened_group);
+    api_put(&server, &cookie, "activities", update).await;
+
+    let (edited_type, edited_group, edited_metadata) = stored(&outgoing);
+    assert_eq!(edited_type, "WITHDRAWAL");
+    assert!(edited_group.is_none());
+    // The retyped row is not a transfer, so the unlink leaves it unflagged.
+    assert_ne!(edited_metadata["flow"]["is_external"], true);
+    let (other_type, other_group, other_metadata) = stored(&incoming);
+    assert_eq!(other_type, "TRANSFER_IN");
+    assert!(other_group.is_none());
+    assert_eq!(other_metadata["flow"]["is_external"], true);
+}
+
+#[tokio::test]
+async fn retyping_a_linked_securities_leg_into_a_split_saves_with_both_legs_reviewed() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let from = create_eur_account(&server, &cookie, "Split source").await;
+    let to = create_eur_account(&server, &cookie, "Split destination").await;
+    let asset = serde_json::json!({"symbol":"ZZSPLITPAIR","kind":"SECURITY","instrumentType":"EQUITY","quoteMode":"MANUAL"});
+    api_post(&server,&cookie,"activities",serde_json::json!({"accountId":from["id"],"activityType":"BUY","activityDate":"2026-03-01T12:00:00Z","currency":"EUR","asset":asset,"quantity":"10","unitPrice":"5"})).await;
+    let outgoing = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":from["id"],"activityType":"TRANSFER_OUT","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","asset":asset,"quantity":"2","unitPrice":"5"})).await;
+    let incoming = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":to["id"],"activityType":"TRANSFER_IN","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","asset":asset,"quantity":"2","unitPrice":"5"})).await;
+    let (pat, session) = activity_writer_session(&server, &cookie).await;
+    let link = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "link_transfer_activities",
+        serde_json::json!({"pairs":[{"activityAId":outgoing["id"],"activityBId":incoming["id"]}]}),
+    )
+    .await;
+    assert_eq!(link["errors"], serde_json::json!([]), "{link}");
+    let linked = stored_activities(&server, &cookie, &from).await;
+    let group = activity_by_id(&linked, &outgoing["id"])["sourceGroupId"].clone();
+    assert!(group.is_string(), "{linked:?}");
+
+    let mut update = serde_json::json!({"id":outgoing["id"],"accountId":from["id"],"activityType":"SPLIT","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","asset":{"id":outgoing["assetId"]},"amount":"2","unlinkTransferPairId":incoming["id"],"unlinkTransferGroupId":group,"retype":true});
+    let review = api_post(
+        &server,
+        &cookie,
+        "activities/split-effects",
+        serde_json::json!([update.clone()]),
+    )
+    .await;
+    let reviewed: Vec<&str> = review[0]
+        .as_array()
+        .unwrap_or_else(|| panic!("{review}"))
+        .iter()
+        .map(|effect| effect["activityId"].as_str().unwrap())
+        .collect();
+    assert!(
+        reviewed.contains(&outgoing["id"].as_str().unwrap()),
+        "{review}"
+    );
+    assert!(
+        reviewed.contains(&incoming["id"].as_str().unwrap()),
+        "{review}"
+    );
+    update["splitReview"] = review[0].clone();
+    api_put(&server, &cookie, "activities", update).await;
+
+    let after_from = stored_activities(&server, &cookie, &from).await;
+    let edited = activity_by_id(&after_from, &outgoing["id"]);
+    assert_eq!(edited["activityType"], "SPLIT", "{edited}");
+    assert!(edited["sourceGroupId"].is_null(), "{edited}");
+    let after_to = stored_activities(&server, &cookie, &to).await;
+    let other = activity_by_id(&after_to, &incoming["id"]);
+    assert_eq!(other["activityType"], "TRANSFER_IN", "{other}");
+    assert!(other["sourceGroupId"].is_null(), "{other}");
+}
+
+#[tokio::test]
+async fn retyping_a_bond_buy_into_interest_keeps_the_stored_bond() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let account = create_eur_account(&server, &cookie, "Bond account").await;
+    // An equity with the same symbol: a symbol-only save would land on it.
+    let equity = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":account["id"],"activityType":"BUY","activityDate":"2026-03-01T12:00:00Z","currency":"EUR","asset":{"symbol":"ZZBONDSAME","kind":"SECURITY","instrumentType":"EQUITY","quoteMode":"MANUAL"},"quantity":"1","unitPrice":"5"})).await;
+    let bond = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":account["id"],"activityType":"BUY","activityDate":"2026-03-02T12:00:00Z","currency":"EUR","asset":{"symbol":"ZZBONDSAME","kind":"SECURITY","instrumentType":"BOND","quoteMode":"MANUAL"},"quantity":"2","unitPrice":"100"})).await;
+    assert_ne!(bond["assetId"], equity["assetId"], "{bond} {equity}");
+
+    // What the interest form sends for the kept symbol: the stored asset's id,
+    // kind and quote currency.
+    api_put(&server,&cookie,"activities",serde_json::json!({"id":bond["id"],"accountId":account["id"],"activityType":"INTEREST","activityDate":"2026-03-02T12:00:00Z","currency":"EUR","asset":{"id":bond["assetId"],"symbol":"ZZBONDSAME","instrumentType":"BOND","quoteCcy":"EUR"},"amount":"3","retype":true})).await;
+
+    let stored = stored_activities(&server, &cookie, &account).await;
+    let retyped = activity_by_id(&stored, &bond["id"]);
+    assert_eq!(retyped["activityType"], "INTEREST", "{retyped}");
+    assert_eq!(retyped["assetId"], bond["assetId"], "{retyped}");
+}
+
+#[tokio::test]
+async fn retyping_a_linked_manual_leg_replaces_its_legacy_type_override() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (cash, _, _, _, _) = category_save_fixture(&server, &cookie).await;
+    let destination = create_eur_account(&server, &cookie, "Legacy override destination").await;
+    let outgoing = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":cash["id"],"activityType":"TRANSFER_OUT","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50"})).await;
+    let incoming = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":destination["id"],"activityType":"TRANSFER_IN","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50"})).await;
+    let (pat, session) = activity_writer_session(&server, &cookie).await;
+    let link = mcp_call_tool(
+        &server,
+        &pat,
+        &session,
+        "link_transfer_activities",
+        serde_json::json!({"pairs":[{"activityAId":outgoing["id"],"activityBId":incoming["id"]}]}),
+    )
+    .await;
+    assert_eq!(link["errors"], serde_json::json!([]));
+    let profile = api_post(
+        &server,
+        &cookie,
+        "profiles/get_profile_state",
+        serde_json::json!({}),
+    )
+    .await;
+    let path = server
+        ._tmp
+        .path()
+        .join("profiles")
+        .join(profile["session"]["profileId"].as_str().unwrap())
+        .join("app.db");
+    let db = wealthfolio_storage_sqlite::db::DbAccess::plaintext(path.to_str().unwrap())
+        .connect_rusqlite()
+        .unwrap();
+    // A legacy manual row: stored as FEE, shown as TRANSFER_OUT through an override.
+    db.execute(
+        "UPDATE activities SET activity_type='FEE', activity_type_override='TRANSFER_OUT' WHERE id=?1",
+        [outgoing["id"].as_str().unwrap()],
+    )
+    .unwrap();
+
+    let mut update = serde_json::json!({"id":outgoing["id"],"accountId":cash["id"],"activityType":"FEE","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":"12.50","unlinkTransferPairId":incoming["id"],"metadata":"{\"flow\":{}}"});
+    let review = api_post(
+        &server,
+        &cookie,
+        "activities/split-effects",
+        serde_json::json!([update.clone()]),
+    )
+    .await;
+    update["splitReview"] = review[0].clone();
+    api_put(&server, &cookie, "activities", update).await;
+
+    let (raw, type_override, group): (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT activity_type, activity_type_override, source_group_id FROM activities WHERE id=?1",
+            [outgoing["id"].as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((raw.as_str(), type_override), ("FEE", None));
+    assert!(group.is_none());
+}
+
+#[tokio::test]
+async fn a_chosen_type_replaces_a_legacy_override_that_a_plain_edit_keeps() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    let (cash, _, _, _, _) = category_save_fixture(&server, &cookie).await;
+    let profile = api_post(
+        &server,
+        &cookie,
+        "profiles/get_profile_state",
+        serde_json::json!({}),
+    )
+    .await;
+    let path = server
+        ._tmp
+        .path()
+        .join("profiles")
+        .join(profile["session"]["profileId"].as_str().unwrap())
+        .join("app.db");
+    let db = wealthfolio_storage_sqlite::db::DbAccess::plaintext(path.to_str().unwrap())
+        .connect_rusqlite()
+        .unwrap();
+
+    for (retype, expected_override, amount) in
+        [(false, Some("TRANSFER_OUT"), "2.50"), (true, None, "3.50")]
+    {
+        let row = api_post(&server,&cookie,"activities",serde_json::json!({"accountId":cash["id"],"activityType":"FEE","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":amount})).await;
+        // A legacy manual row: stored as FEE, shown as TRANSFER_OUT through an override.
+        db.execute(
+            "UPDATE activities SET activity_type_override='TRANSFER_OUT' WHERE id=?1",
+            [row["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        // Sending the stored type is a plain edit unless the user chose it.
+        api_put(
+            &server,
+            &cookie,
+            "activities",
+            serde_json::json!({"id":row["id"],"accountId":cash["id"],"activityType":"FEE","activityDate":"2026-04-01T12:00:00Z","currency":"EUR","amount":amount,"retype":retype}),
+        )
+        .await;
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT activity_type_override FROM activities WHERE id=?1",
+                [row["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), expected_override, "retype={retype}");
+    }
+}
+
+#[tokio::test]
 async fn transfer_edits_preserve_classification_and_unlink_only_counterpart_fields() {
     let server = spawn_server(true, false).await;
     let cookie = login(&server).await;
@@ -5743,4 +7544,356 @@ async fn internal_transfer_pair_reviews_match_commits_and_reject_stale_legs_atom
             assert_eq!(amount, "25");
         }
     }
+}
+
+/// Calls a prepare tool, then its commit with the reviewed change and its
+/// reviewId unchanged.
+async fn mcp_prepare_commit(
+    server: &TestServer,
+    pat: &str,
+    session: &str,
+    prepare: &str,
+    commit: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let prepared = mcp_call_tool(server, pat, session, prepare, arguments).await;
+    mcp_call_tool(
+        server,
+        pat,
+        session,
+        commit,
+        serde_json::json!({"change": prepared["change"], "reviewId": prepared["reviewId"]}),
+    )
+    .await
+}
+
+async fn mcp_payee(
+    server: &TestServer,
+    pat: &str,
+    session: &str,
+    query: &str,
+) -> Option<serde_json::Value> {
+    let listed = mcp_call_tool(
+        server,
+        pat,
+        session,
+        "list_payees",
+        serde_json::json!({"query": query}),
+    )
+    .await;
+    listed["payees"].as_array().unwrap().first().cloned()
+}
+
+#[tokio::test]
+async fn mcp_sets_merges_payees_and_changes_a_recurring_payment() {
+    let server = spawn_server(true, false).await;
+    let cookie = login(&server).await;
+    disable_market_data_providers(&server, &cookie).await;
+    api_put(
+        &server,
+        &cookie,
+        "settings",
+        serde_json::json!({"baseCurrency": "USD"}),
+    )
+    .await;
+    let base = "USD";
+    let account = api_post(
+        &server,
+        &cookie,
+        "accounts",
+        serde_json::json!({
+            "name": "Checking", "accountType": "CASH", "currency": base,
+            "isDefault": false, "isActive": true, "trackingMode": "TRANSACTIONS"
+        }),
+    )
+    .await;
+    api_put(
+        &server,
+        &cookie,
+        "spending/settings",
+        serde_json::json!({"enabled": true, "accountIds": [account["id"]]}),
+    )
+    .await;
+    let withdrawal = |date: chrono::NaiveDate, amount: &str, notes: &str| {
+        serde_json::json!({
+            "accountId": account["id"], "activityType": "WITHDRAWAL",
+            "activityDate": format!("{date}T12:00:00Z"), "currency": base,
+            "amount": amount, "notes": notes
+        })
+    };
+    let today = chrono::Utc::now().date_naive();
+    let mut gym = Vec::new();
+    for months_ago in (1..=4).rev() {
+        let date = today - chrono::Months::new(months_ago);
+        let row = api_post(
+            &server,
+            &cookie,
+            "activities",
+            withdrawal(date, "40", "GYM CLUB"),
+        )
+        .await;
+        gym.push(row["id"].clone());
+    }
+    let mut cafe = Vec::new();
+    for days_ago in [20, 21] {
+        let date = today - chrono::Days::new(days_ago);
+        let row = api_post(
+            &server,
+            &cookie,
+            "activities",
+            withdrawal(date, "4.50", "CAFE 1"),
+        )
+        .await;
+        cafe.push(row["id"].clone());
+    }
+    let (pat, session) = category_writer_session(&server, &cookie).await;
+    let (pat, session) = (pat.as_str(), session.as_str());
+
+    // Set payees by new names.
+    for (ids, name) in [(&gym, "Gym Club"), (&cafe, "Corner Cafe")] {
+        let committed = mcp_prepare_commit(
+            &server,
+            pat,
+            session,
+            "prepare_transaction_payees",
+            "commit_transaction_payees",
+            serde_json::json!({"activityIds": ids, "newPayeeName": name}),
+        )
+        .await;
+        assert_eq!(committed["updated"], ids.len());
+    }
+    let corner = mcp_payee(&server, pat, session, "corner").await.unwrap();
+    assert_eq!(corner["transactionCount"], 2);
+
+    // A change reviewed before the payee moved is refused, and creates nothing.
+    let stale = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "prepare_transaction_payees",
+        serde_json::json!({"activityIds": [cafe[0]], "newPayeeName": "Bakery"}),
+    )
+    .await;
+    // The same change under another name is refused, and creates nothing.
+    let mut renamed = stale["change"].clone();
+    renamed["newPayeeName"] = serde_json::json!("Bakeshop");
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_transaction_payees",
+        serde_json::json!({"change": renamed, "reviewId": stale["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("differs from the one reviewed"), "{error}");
+    assert!(mcp_payee(&server, pat, session, "bakeshop").await.is_none());
+    mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_transaction_payees",
+        "commit_transaction_payees",
+        serde_json::json!({"activityIds": [cafe[0]], "newPayeeName": "Cafe Two"}),
+    )
+    .await;
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_transaction_payees",
+        serde_json::json!({"change": stale["change"], "reviewId": stale["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("changed since review"), "{error}");
+    assert!(mcp_payee(&server, pat, session, "bakery").await.is_none());
+
+    // Merge Cafe Two into Corner Cafe. The reviewed merge sent with another
+    // target, under that target's current name, is refused first.
+    let cafe_two = mcp_payee(&server, pat, session, "cafe two").await.unwrap();
+    let gym_club = mcp_payee(&server, pat, session, "gym").await.unwrap();
+    let merge = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "prepare_payee_change",
+        serde_json::json!({
+            "payeeId": cafe_two["id"], "action": "merge", "targetPayeeId": corner["id"]
+        }),
+    )
+    .await;
+    let mut swapped = merge["change"].clone();
+    swapped["targetPayeeId"] = gym_club["id"].clone();
+    swapped["expectedTargetName"] = gym_club["name"].clone();
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_payee_change",
+        serde_json::json!({"change": swapped, "reviewId": merge["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("differs from the one reviewed"), "{error}");
+    assert!(mcp_payee(&server, pat, session, "cafe two").await.is_some());
+    mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_payee_change",
+        "commit_payee_change",
+        serde_json::json!({
+            "payeeId": cafe_two["id"], "action": "merge", "targetPayeeId": corner["id"]
+        }),
+    )
+    .await;
+    assert!(mcp_payee(&server, pat, session, "cafe two").await.is_none());
+    let corner = mcp_payee(&server, pat, session, "corner").await.unwrap();
+    assert_eq!(corner["transactionCount"], 2);
+
+    // Confirm the gym proposal, then pause it.
+    let recurring = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "get_recurring_payments",
+        serde_json::json!({}),
+    )
+    .await;
+    let gym_club = mcp_payee(&server, pat, session, "gym").await.unwrap();
+    assert!(
+        recurring["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["payee"]["id"] == gym_club["id"]),
+        "{recurring}"
+    );
+    let confirmed = mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_recurring_payment_change",
+        "commit_recurring_payment_change",
+        serde_json::json!({"payeeId": gym_club["id"], "decision": "confirm"}),
+    )
+    .await;
+    assert_eq!(confirmed["status"], "active");
+    let subscription = confirmed["subscriptionId"].clone();
+    let pause = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "prepare_recurring_payment_change",
+        serde_json::json!({"subscriptionId": subscription, "status": "paused"}),
+    )
+    .await;
+    // The reviewed pause made a cancellation is refused.
+    let mut cancel = pause["change"].clone();
+    cancel["update"]["patch"]["status"] = serde_json::json!("cancelled");
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_recurring_payment_change",
+        serde_json::json!({"change": cancel, "reviewId": pause["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("differs from the one reviewed"), "{error}");
+    // Cancelled meanwhile: the reviewed pause is refused.
+    mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_recurring_payment_change",
+        "commit_recurring_payment_change",
+        serde_json::json!({"subscriptionId": subscription, "status": "cancelled"}),
+    )
+    .await;
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_recurring_payment_change",
+        serde_json::json!({"change": pause["change"], "reviewId": pause["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("changed since the review"), "{error}");
+    let paused = mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_recurring_payment_change",
+        "commit_recurring_payment_change",
+        serde_json::json!({"subscriptionId": subscription, "status": "paused"}),
+    )
+    .await;
+    assert_eq!(paused["status"], "paused");
+
+    // A rule can name a payee that doesn't exist yet; saving it creates it.
+    let draft = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "create_categorization_rule",
+        serde_json::json!({"pattern": "CAFE", "payeeName": "Neighbourhood Bakery"}),
+    )
+    .await;
+    assert_eq!(draft["newPayeeName"], "Neighbourhood Bakery");
+    let saved = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "commit_categorization_rule",
+        serde_json::json!({"rule": draft["rule"], "newPayeeName": draft["newPayeeName"]}),
+    )
+    .await;
+    let bakery = mcp_payee(&server, pat, session, "neighbourhood")
+        .await
+        .unwrap();
+    assert_eq!(saved["created"]["payeeId"], bakery["id"]);
+
+    // A rename reviewed before another rename is refused.
+    let stale = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "prepare_payee_change",
+        serde_json::json!({"payeeId": bakery["id"], "action": "rename", "name": "Bakery Two"}),
+    )
+    .await;
+    mcp_prepare_commit(
+        &server,
+        pat,
+        session,
+        "prepare_payee_change",
+        "commit_payee_change",
+        serde_json::json!({"payeeId": bakery["id"], "action": "rename", "name": "Bakery Three"}),
+    )
+    .await;
+    let error = mcp_call_tool_error(
+        &server,
+        pat,
+        session,
+        "commit_payee_change",
+        serde_json::json!({"change": stale["change"], "reviewId": stale["reviewId"]}),
+    )
+    .await;
+    assert!(error.contains("changed since review"), "{error}");
+    assert!(mcp_payee(&server, pat, session, "bakery three")
+        .await
+        .is_some());
+
+    // The merchant total counts only that payee.
+    let insight = mcp_call_tool(
+        &server,
+        pat,
+        session,
+        "get_spending_insight",
+        serde_json::json!({
+            "startDate": (today - chrono::Months::new(6)).to_string(),
+            "endDate": today.to_string(),
+            "payeeIds": [corner["id"]]
+        }),
+    )
+    .await;
+    assert_eq!(insight["insight"]["headline"]["spent"].as_f64(), Some(9.0));
 }

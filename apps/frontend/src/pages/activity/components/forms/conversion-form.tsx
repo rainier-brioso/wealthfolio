@@ -8,7 +8,8 @@ import { Button } from "@wealthfolio/ui/components/ui/button";
 import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import type { TFunction } from "i18next";
 import { useMemo } from "react";
-import { FormProvider, useForm, type Resolver } from "react-hook-form";
+import { useForm, type Resolver } from "react-hook-form";
+import { ActivityFormProvider } from "./fields/activity-form-provider";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import {
@@ -16,6 +17,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -76,6 +78,7 @@ export const createConversionFormSchema = (t?: TFunction) =>
       toAssetMetadata: assetMetadataSchema,
       toQuoteMode: z.enum([QuoteMode.MARKET, QuoteMode.MANUAL]).optional(),
       comment: z.string().optional().nullable(),
+      description: z.string().optional(),
     })
     .refine(
       (data) => {
@@ -150,7 +153,11 @@ export function ConversionForm({
 
   // Today's holdings: a warning only, since the conversion may be dated in
   // the past. The engine decides when it folds, from the history.
-  const { holdings, isLoading: isHoldingsLoading } = useHoldings({ type: "account", accountId });
+  const {
+    holdings,
+    isLoading: isHoldingsLoading,
+    isComplete: holdingsComplete,
+  } = useHoldings({ type: "account", accountId });
   const heldQuantity = useMemo(() => {
     // An existing asset is found by id: one symbol can name two listings.
     const holding = fromExistingAssetId
@@ -179,14 +186,18 @@ export function ConversionForm({
   ]);
   const quantity = Number(fromQuantity);
   const convertsMoreThanHeld =
-    !isHoldingsLoading && !!fromAssetId && quantity > 0 && quantity > heldQuantity;
+    holdingsComplete &&
+    !isHoldingsLoading &&
+    !!fromAssetId &&
+    quantity > 0 &&
+    quantity > heldQuantity;
 
   const handleSubmit = createValidatedSubmit(form, async (data) => {
     await onSubmit(data);
   });
 
   return (
-    <FormProvider {...form}>
+    <ActivityFormProvider {...form}>
       <form onSubmit={handleSubmit} className="space-y-4">
         <FormSection title={t("activity:form.section_conversion")}>
           <p className="text-muted-foreground text-sm">{t("activity:form.conversion_hint")}</p>
@@ -237,6 +248,8 @@ export function ConversionForm({
           <QuantityInput name="toQuantity" label={t("activity:form.label_quantity")} />
         </FormSection>
 
+        <DescriptionInput />
+
         <NotesInput
           name="comment"
           label={t("activity:form.label_notes")}
@@ -262,6 +275,6 @@ export function ConversionForm({
           </Button>
         </div>
       </form>
-    </FormProvider>
+    </ActivityFormProvider>
   );
 }

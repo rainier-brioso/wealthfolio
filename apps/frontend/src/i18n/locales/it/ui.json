@@ -111,21 +111,37 @@
     "search": "Cerca ...",
     "reset": "Reimposta",
     "columns": "Colonne",
+    "moveColumnUp": "Sposta {{column}} in alto",
+    "moveColumnDown": "Sposta {{column}} in basso",
+    "resetColumnOrder": "Reimposta ordine colonne",
+    "pinnedColumns": "Fissate",
     "sortAsc": "Asc",
     "sortDesc": "Desc",
     "hide": "Nascondi"
   },
   "datePicker": {
+    "invalidDate": "Inserisci una data valida.",
     "dateLabel": "Data",
     "pick": "Scegli una data",
+    "time": "Ora",
+    "done": "Fatto",
     "previousMonth": "Mese precedente",
     "nextMonth": "Mese successivo",
     "chooseMonth": "Scegli mese",
     "chooseYear": "Scegli anno",
+    "chooseDecade": "Scegli il decennio",
     "previousYear": "Anno precedente",
-    "nextYear": "Anno successivo"
+    "nextYear": "Anno successivo",
+    "previousDecade": "Decennio precedente",
+    "nextDecade": "Decennio successivo",
+    "previousCentury": "Secolo precedente",
+    "nextCentury": "Secolo successivo",
+    "dayPlaceholder": "gg",
+    "monthPlaceholder": "mm",
+    "yearPlaceholder": "aaaa"
   },
   "dateRange": {
+    "reversed": "La data di inizio è successiva alla data di fine.",
     "pick": "Scegli un intervallo di date",
     "notSet": "Non impostato",
     "chooseCustom": "Scegli un intervallo di date personalizzato",
@@ -208,6 +224,7 @@
     "typeToSearch": "Digita per cercare"
   },
   "sheet": {
+    "back": "Indietro",
     "close": "Chiudi"
   },
   "page": {

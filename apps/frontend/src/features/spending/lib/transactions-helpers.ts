@@ -1,3 +1,4 @@
+import { activityTexts, type ActivityTexts } from "@/lib/activity-utils";
 import type { TaxonomyCategory } from "@/lib/types";
 
 import {
@@ -8,10 +9,12 @@ import {
 import type {
   ActivityTaxonomyAssignment,
   CashActivity,
+  CashFlowBucket,
   CurrencyNet,
   NetSummary,
   TransferLinkStatus,
 } from "../types/cash-activity";
+import type { PayeeSummary } from "../types/payee";
 import { formatZonedDateKey } from "./timezone";
 import type { DayGroup } from "@/lib/day-groups";
 
@@ -19,6 +22,16 @@ import type { DayGroup } from "@/lib/day-groups";
 export function stableArr(s: Set<string>): string[] | undefined {
   if (s.size === 0) return undefined;
   return [...s].sort();
+}
+
+/** The buckets the transactions can be filtered by. */
+export const CASH_FLOW_FILTERS = ["spending", "income", "saving"] as const;
+
+/** The known buckets of a `flows` filter; others are ignored. */
+export function cashFlowBuckets(flows: Set<string>): CashFlowBucket[] | undefined {
+  return stableArr(flows)?.filter((flow): flow is CashFlowBucket =>
+    (CASH_FLOW_FILTERS as readonly string[]).includes(flow),
+  );
 }
 
 /** "transaction" / "transactions" given a count. */
@@ -79,8 +92,21 @@ export interface TransactionDisplay {
   isNeutral: boolean;
   /** "-" for outflow, "+" for income/refund, "" for neutral. */
   sign: string;
-  /** Absolute-safe parsed amount (0 when unparseable). */
-  safeAmount: number;
+  /** The parsed amount; null when the row has none, which is not a 0. */
+  safeAmount: number | null;
+}
+
+/**
+ * The colour of a transaction's amount: money in stands out, while spending and
+ * saving, most of any list, stay plain. Grey counts as neither, or has no amount.
+ */
+export function amountColorClass({
+  isOutflow,
+  isNeutral,
+  safeAmount,
+}: Pick<TransactionDisplay, "isOutflow" | "isNeutral" | "safeAmount">): string {
+  if (safeAmount === null || isNeutral) return "text-muted-foreground";
+  return isOutflow ? "text-foreground" : "text-success";
 }
 
 export function isTransferCashActivity(activity: {
@@ -91,11 +117,58 @@ export function isTransferCashActivity(activity: {
   return activityType === "TRANSFER_IN" || activityType === "TRANSFER_OUT";
 }
 
-export function getTransferLinkStatus(activity: CashActivity): TransferLinkStatus | null {
+export function getTransferLinkStatus(
+  activity: Pick<
+    CashActivity,
+    "activityType" | "activityTypeOverride" | "sourceGroupId" | "transferLinkStatus"
+  >,
+): TransferLinkStatus | null {
   if (!isTransferCashActivity(activity)) {
     return null;
   }
   return activity.transferLinkStatus ?? (activity.sourceGroupId ? "linked" : "unlinked");
+}
+
+/**
+ * The texts under a transaction's title: both of them under a payee, else the
+ * user's note when the statement's text is the title and the two differ.
+ */
+export function secondaryTexts(
+  activity: Pick<CashActivity, "description" | "notes">,
+  payee: PayeeSummary | null | undefined,
+  texts: ActivityTexts = activityTexts(activity.description, activity.notes),
+): string | null {
+  const { description, note } = texts;
+  const shown = payee || description ? [payee && description, note] : [];
+  return shown.filter(Boolean).join(" · ") || null;
+}
+
+/**
+ * An activity's texts beside its shown payee: the statement's description
+ * only when it says more than the payee's name, whatever its capitals. With the bank description
+ * hidden, it stays only on a row that has neither a payee nor a note.
+ */
+export function textsBesidePayee(
+  activity: Pick<CashActivity, "description" | "notes">,
+  payee: PayeeSummary | null | undefined,
+  showBankDescription = true,
+): ActivityTexts {
+  const texts = activityTexts(activity.description, activity.notes);
+  const hidden = showBankDescription
+    ? payee && texts.description?.toLowerCase() === payee.name.trim().toLowerCase()
+    : payee || texts.note;
+  return hidden ? { ...texts, description: undefined } : texts;
+}
+
+/**
+ * A transfer between the user's own accounts has no payee to show or set,
+ * also one into savings.
+ */
+export function hasPayee(
+  activity: Pick<CashActivity, "activityType" | "activityTypeOverride" | "sourceGroupId"> &
+    Partial<Pick<CashActivity, "transferLinkStatus">>,
+): boolean {
+  return getTransferLinkStatus(activity) !== "linked";
 }
 
 export function getTransactionDisplay(
@@ -103,8 +176,8 @@ export function getTransactionDisplay(
   accountType: string | undefined,
 ): TransactionDisplay {
   if (activity.cashFlowBucket) {
-    const amount = parseFloat(activity.amount ?? "0");
-    const safeAmount = Number.isFinite(amount) ? amount : 0;
+    const amount = parseFloat(activity.amount ?? "");
+    const safeAmount = Number.isFinite(amount) ? amount : null;
     const spendingAmount = getActivitySpendingAmount(activity, accountType);
     const isIncome = activity.cashFlowBucket === "income";
     const isSaving = activity.cashFlowBucket === "saving";
@@ -125,8 +198,8 @@ export function getTransactionDisplay(
   const isRefund = spendingAmount < 0;
   const isNeutral = !isOutflow && !isIncome && !isRefund;
   const sign = netSign(activity);
-  const amount = parseFloat(activity.amount ?? "0");
-  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const amount = parseFloat(activity.amount ?? "");
+  const safeAmount = Number.isFinite(amount) ? amount : null;
   return { isOutflow, isIncome, isSaving, isRefund, isNeutral, sign, safeAmount };
 }
 

@@ -25,6 +25,10 @@ with a React frontend, Tauri desktop/mobile runtime, and Axum web server.
 - For multi-step work, give a brief plan with verification steps. Keep plans
   clear and concise; identify what is reused, added, and deferred, and list
   unresolved questions only when they need an answer.
+- Name branches `fix/…`, `feat/…` or `chore/…` plus a short slug (e.g.
+  `fix/monte-carlo-caption-overlap`). If the session gave you an auto-generated
+  `claude/…` branch, rename it with `git branch -m` before the first push; once
+  a PR is open its branch can't be renamed.
 
 ## Architecture boundaries for fixes and refactors
 
@@ -191,6 +195,16 @@ check.
   flows, use `pnpm test:e2e` or focused specs. Before running E2E tests, consult
   `.claude/skills/run-e2e-tests/SKILL.md` and `e2e/README.md` for setup; use the
   selected suite's script/config for its server and browser requirements.
+- **Calculations that must agree:** when a change makes several calculations or
+  screens give the same answer, add one test that gives them the same input at
+  each threshold (the exact value, just under and just over) and checks that
+  they agree.
+- **Changed rules:** search for every other place that states or copies the
+  rule: other comparisons, frontend copies, and UI text in every supported
+  locale. Update them in the same change, or name the ones left on purpose.
+- **Calculation changes, before opening a PR:** have a fresh agent review the
+  exact diff, read-only, and write the PR description from the diff, not from
+  the commit subjects.
 
 For full PR checks and environment prerequisites, consult
 `.github/workflows/pr-check.yml` and relevant specialized workflows when working

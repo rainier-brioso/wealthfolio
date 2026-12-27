@@ -43,6 +43,7 @@ import { profilePreferenceKey } from "@/hooks/use-persistent-state";
 import { usePortfolios } from "@/hooks/use-portfolios";
 import { useSyncMarketDataMutation } from "@/hooks/use-sync-market-data";
 import { useTaxonomy } from "@/hooks/use-taxonomies";
+import { isIncludedIn } from "@/lib/account-meta";
 import { AccountPurpose, AccountType, HoldingType } from "@/lib/constants";
 import { QueryKeys } from "@/lib/query-keys";
 import type {
@@ -120,6 +121,7 @@ import {
 } from "./allocation-worksheet-utils";
 import { accountScopeKey } from "./target-scope";
 import { copyText } from "@wealthfolio/ui/lib/clipboard";
+import { CALCULATION_REQUIRED, isHoldingsScopeReady } from "@/lib/holdings-scope";
 
 const DISCLOSURE_STORAGE_KEY = "wealthfolio:rebalancing-worksheet-disclosure:v2";
 const DRAFT_STORAGE_PREFIX = "wealthfolio:rebalancing-worksheet-draft:v3";
@@ -279,7 +281,7 @@ function positionChangeAmount(
  * recorded has no price here, and the core reports the line instead.
  */
 function unitPriceFor(position: WorksheetPosition): number | undefined {
-  if (position.quantity <= 0 || position.value <= 0) return undefined;
+  if (position.isUnpriced || position.quantity <= 0 || position.value <= 0) return undefined;
   return position.value / position.quantity;
 }
 
@@ -336,6 +338,8 @@ function buildPositions(
     const value = Number(holding.marketValue.base) || 0;
     current.value += value;
     current.quantity += holding.quantity;
+    // A holding with no quote is valued at its cost and carries no price.
+    if (holding.price == null) current.isUnpriced = true;
     const accountHolding = current.accountHoldings.find(
       (item) => item.accountId === holding.accountId,
     );
@@ -775,6 +779,11 @@ export function AllocationWorksheetTab({
     () => holdingAccounts.filter((account) => account.accountType !== AccountType.CASH),
     [holdingAccounts],
   );
+  // What "All accounts" covers.
+  const includedAccounts = useMemo(
+    () => accounts.filter((account) => isIncludedIn(account.meta, "investments")),
+    [accounts],
+  );
   const { data: portfolios = [] } = usePortfolios();
 
   const [panel, setPanel] = useState<WorksheetPanel>("setup");
@@ -856,8 +865,8 @@ export function AllocationWorksheetTab({
         portfolios.find((portfolio) => portfolio.id === accountScope.portfolioId)?.accountIds ?? [];
       return accounts.filter((account) => accountIds.includes(account.id));
     }
-    return accounts;
-  }, [accountScope, accounts, portfolios]);
+    return includedAccounts;
+  }, [accountScope, accounts, includedAccounts, portfolios]);
   const scopedAccountIds = useMemo(
     () => scopedAccounts.map((account) => account.id),
     [scopedAccounts],
@@ -886,8 +895,22 @@ export function AllocationWorksheetTab({
       };
     }),
   });
-  const scopedHoldings = holdingQueries.flatMap((query) => query.data ?? []);
-  const holdingsLoading = holdingQueries.some((query) => query.isPending);
+  const holdingsComplete = holdingQueries.every(
+    (query) =>
+      query.isSuccess &&
+      isHoldingsScopeReady(query.data.incompleteAccounts) &&
+      query.data.holdings.every((holding) => holding.marketValue.base != null),
+  );
+  const scopedHoldings = holdingsComplete
+    ? holdingQueries.flatMap((query) => query.data?.holdings ?? [])
+    : [];
+  const holdingsLoading = holdingQueries.some(
+    (query) =>
+      query.isLoading ||
+      query.data?.incompleteAccounts.some(
+        (account) => account.status === "pending" && account.reasonCode === CALCULATION_REQUIRED,
+      ),
+  );
   const holdingsVersion = holdingQueries.map((query) => query.dataUpdatedAt).join("|");
   // What the chosen accounts can deploy, as the core counts it: one rule per
   // account and in total. The drift report's figure spans the whole scope and
@@ -977,7 +1000,7 @@ export function AllocationWorksheetTab({
       isSourceLoading ||
       assetsLoading ||
       accountsLoading ||
-      holdingsLoading
+      !holdingsComplete
     ) {
       return;
     }
@@ -1044,6 +1067,7 @@ export function AllocationWorksheetTab({
     draftStorageKey,
     eligibleAssets,
     holdingsLoading,
+    holdingsComplete,
     isSourceLoading,
     profile?.allowSells,
     scopedAccountIds,
@@ -1094,6 +1118,7 @@ export function AllocationWorksheetTab({
     assetsLoading ||
     accountsLoading ||
     holdingsLoading ||
+    !holdingsComplete ||
     latestQuotes.isFetching;
 
   // Validates and projects the worksheet as it stands. Mode, rule and eligible
@@ -1165,6 +1190,14 @@ export function AllocationWorksheetTab({
   }
   if (!profile || !driftReport)
     return loadingHeading ? <div className="mb-5">{loadingHeading}</div> : null;
+  if (!holdingsComplete) {
+    return (
+      <div className="space-y-5">
+        {loadingHeading}
+        <p role="alert">{t("holdings:scope_unavailable")}</p>
+      </div>
+    );
+  }
 
   const currency = driftReport.baseCurrency;
   const fundingByAccount = new Map(

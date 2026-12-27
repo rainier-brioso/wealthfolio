@@ -1,4 +1,5 @@
 import { getCategoryLabel } from "@/lib/taxonomy-labels";
+import { activityTexts } from "@/lib/activity-utils";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
@@ -34,6 +35,7 @@ import {
 } from "../../lib/category-drilldown";
 import { descendantCategoryIds } from "../../lib/category-rollup";
 import { getActivitySpendingAmount } from "../../lib/constants";
+import { secondaryTexts } from "../../lib/transactions-helpers";
 import { CategoryIcon } from "../category-chips";
 
 interface CategoryTransactionsSheetProps {
@@ -217,18 +219,12 @@ export function CategoryTransactionsSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        className="flex w-full flex-col gap-0 p-0 sm:max-w-lg"
-        // SheetContent injects an inline paddingTop (safe-area + 1.5rem) that a
-        // className can't override. Zero it here and reapply safe-area inside
-        // the header so the gradient runs edge-to-edge from the very top.
-        style={{ paddingTop: 0 }}
-      >
+      <SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-lg">
         {/* ── Header ─────────────────────────────────────────────────── */}
         <header
           className="border-border/60 relative border-b px-6 pb-5"
           style={{
-            paddingTop: "calc(env(safe-area-inset-top, 0px) + 1.5rem)",
+            paddingTop: "1.5rem",
             backgroundImage: `linear-gradient(to bottom, ${headerFill} 0%, ${headerFillMid} 55%, transparent 100%)`,
           }}
         >
@@ -405,6 +401,9 @@ export function CategoryTransactionsSheet({
                   const isOutflow = spendingAmount > 0;
                   const displayAmount =
                     spendingAmount !== 0 ? Math.abs(spendingAmount) : Math.abs(safeAmt);
+                  const texts = activityTexts(it.description, it.notes);
+                  const title = it.payee?.name || texts.description || texts.note;
+                  const secondary = secondaryTexts(it, it.payee);
                   return (
                     <li
                       key={it.id}
@@ -412,14 +411,22 @@ export function CategoryTransactionsSheet({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="text-foreground text-sm leading-tight font-medium">
-                          {it.notes != null ? (
-                            <TruncatedText text={it.notes} />
+                          {title ? (
+                            <TruncatedText text={title} />
                           ) : (
                             <span className="text-muted-foreground italic">
                               {it.activityType.toLowerCase()}
                             </span>
                           )}
                         </div>
+                        {secondary ? (
+                          <div
+                            dir="auto"
+                            className="text-muted-foreground text-2xs mt-0.5 truncate"
+                          >
+                            {secondary}
+                          </div>
+                        ) : null}
                         <div className="text-muted-foreground/80 text-2xs mt-0.5 flex items-center gap-1 leading-tight">
                           <span>{formatDate(it.activityDate, dateFormatting)}</span>
                           <span aria-hidden>·</span>

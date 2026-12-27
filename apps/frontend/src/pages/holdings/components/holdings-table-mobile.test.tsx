@@ -1,27 +1,80 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
-
+import { fireEvent, render, screen, within } from "@/test/render";
 import { HoldingType, QuoteMode } from "@/lib/constants";
 import type { Holding } from "@/lib/types";
-
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HoldingsTableMobile } from "./holdings-table-mobile";
 
 vi.mock("@/components/ticker-avatar", () => ({
   TickerAvatar: () => <div data-testid="ticker-avatar" />,
 }));
-
 vi.mock("@/hooks/use-balance-privacy", () => ({
   useBalancePrivacy: () => ({ isBalanceHidden: false }),
 }));
-
-vi.mock("react-router-dom", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("react-router-dom")>()),
-  useNavigate: () => vi.fn(),
+vi.mock("./holdings-mobile-filter-sheet", () => ({ HoldingsMobileFilterSheet: () => null }));
+vi.mock("./cash-holdings-sheet", () => ({
+  CashHoldingsSheet: ({ currency, onClose }: { currency: string; onClose: () => void }) => (
+    <div role="dialog" aria-label={`Cash (${currency})`}>
+      <button onClick={onClose}>Close cash</button>
+    </div>
+  ),
 }));
 
-vi.mock("./holdings-mobile-filter-sheet", () => ({
-  HoldingsMobileFilterSheet: () => null,
-}));
+const security = {
+  id: "holding-1",
+  holdingType: "security",
+  localCurrency: "USD",
+  instrument: { id: "asset/with space", symbol: "TEST", name: "Test investment" },
+} as Holding;
+const cash = {
+  id: "$CASH-USD",
+  holdingType: "cash",
+  localCurrency: "USD",
+  instrument: { id: "$CASH-USD", symbol: "$CASH-USD" },
+} as Holding;
+
+function Detail() {
+  const { state } = useLocation();
+  const { holding } = state as { holding: Holding };
+  return <div role="status">{holding.id}</div>;
+}
+
+it("opens cash details and preserves security link navigation", () => {
+  render(
+    <MemoryRouter initialEntries={["/holdings"]}>
+      <Routes>
+        <Route
+          path="/holdings"
+          element={
+            <HoldingsTableMobile
+              holdings={[security, cash]}
+              isLoading={false}
+              selectedTypes={[]}
+              setSelectedTypes={vi.fn()}
+              accountFilter={{ type: "all" }}
+              onAccountScopeChange={vi.fn()}
+              accounts={[]}
+              portfolios={[]}
+              showAccountScope={false}
+              showSearch={false}
+              showFilterButton={false}
+            />
+          }
+        />
+        <Route path="/holdings/:id" element={<Detail />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const link = screen.getByRole("link", { name: /TEST/ });
+  expect(link).toHaveAttribute("href", "/holdings/asset%2Fwith%20space");
+  expect(screen.getAllByRole("link")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Details for Cash (USD)" }));
+  expect(screen.getByRole("dialog", { name: "Cash (USD)" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close cash" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  fireEvent.click(link);
+  expect(screen.getByRole("status")).toHaveTextContent("holding-1");
+});
 
 const cashHolding: Holding = {
   id: "cash-usd",
@@ -42,7 +95,107 @@ const cashHolding: Holding = {
   asOfDate: "2026-08-18",
 };
 
+const stock = (symbol: string, value: number, fields: Partial<Holding> = {}): Holding => ({
+  ...cashHolding,
+  id: symbol,
+  holdingType: HoldingType.SECURITY,
+  instrument: {
+    id: symbol,
+    symbol,
+    name: `${symbol} Inc.`,
+    currency: "USD",
+    quoteMode: QuoteMode.MARKET,
+  },
+  quantity: 1,
+  marketValue: { local: value, base: value },
+  totalGain: { local: 40, base: 40 },
+  totalGainPct: 0.1,
+  realizedGain: { local: 15, base: 15 },
+  weight: 0.5,
+  ...fields,
+});
+
 describe("HoldingsTableMobile", () => {
+  beforeEach(() => localStorage.clear());
+
+  const renderList = (holdings: Holding[]) =>
+    render(
+      <MemoryRouter>
+        <HoldingsTableMobile
+          holdings={holdings}
+          isLoading={false}
+          selectedTypes={[]}
+          setSelectedTypes={vi.fn()}
+          accountFilter={{ type: "all" }}
+          onAccountScopeChange={vi.fn()}
+          accounts={[]}
+          portfolios={[]}
+          showRealizedPnl
+        />
+      </MemoryRouter>,
+    );
+
+  it("groups cash apart, totals each group and says what the gains measure", () => {
+    renderList([stock("SMALL", 100), cashHolding, stock("BIG", 300)]);
+    const cashGroup = screen.getByRole("region", { name: /^Cash/ });
+    const investments = screen.getByRole("region", { name: /^Investments.*400\.00/ });
+    expect(within(cashGroup).getByRole("button")).toBeInTheDocument();
+    expect(within(investments).getByText("P&L")).toBeInTheDocument();
+    expect(
+      within(investments)
+        .getAllByRole("link")
+        .map((row) => row.textContent),
+    ).toEqual([expect.stringContaining("BIG"), expect.stringContaining("SMALL")]);
+    expect(within(investments).getAllByRole("link")[0]).toHaveTextContent("+$40.00+10.00%");
+  });
+
+  it("leaves out a total it cannot know", () => {
+    renderList([stock("A", 100), stock("B", 300, { weight: undefined })]);
+    expect(screen.getByRole("region", { name: "Investments" })).toBeInTheDocument();
+  });
+
+  it("shows realized P&L and weight once they are switched on", async () => {
+    renderList([stock("A", 100)]);
+    const row = screen.getByRole("link");
+    expect(row).not.toHaveTextContent("Realized P&L");
+    fireEvent.click(screen.getByRole("button", { name: "Display Options" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "Realized P&L" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Weight" }));
+    expect(row).toHaveTextContent("Realized P&L +$15.00");
+    expect(row).toHaveTextContent("50.00% · A Inc.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Daily" }));
+    expect(row).not.toHaveTextContent("Realized P&L");
+    expect(screen.queryByRole("switch", { name: "Realized P&L" })).not.toBeInTheDocument();
+  });
+
+  it("does not reopen cash details when a removed balance returns", () => {
+    const view = (holdings: Holding[]) => (
+      <HoldingsTableMobile
+        holdings={holdings}
+        isLoading={false}
+        selectedTypes={[]}
+        setSelectedTypes={vi.fn()}
+        accountFilter={{ type: "all" }}
+        onAccountScopeChange={vi.fn()}
+        accounts={[]}
+        portfolios={[]}
+        showAccountScope={false}
+        showSearch={false}
+        showFilterButton={false}
+      />
+    );
+    const { rerender } = render(view([cashHolding]));
+    fireEvent.click(screen.getByRole("button", { name: "Details for Cash (USD)" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    rerender(view([]));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    rerender(view([cashHolding]));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details for Cash (USD)" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
   it("keeps its controls available while holdings load", () => {
     render(
       <HoldingsTableMobile

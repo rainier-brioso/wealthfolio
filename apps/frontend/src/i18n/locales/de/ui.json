@@ -110,21 +110,37 @@
     "search": "Suchen ...",
     "reset": "Zurücksetzen",
     "columns": "Spalten",
+    "moveColumnUp": "{{column}} nach oben verschieben",
+    "moveColumnDown": "{{column}} nach unten verschieben",
+    "resetColumnOrder": "Spaltenreihenfolge zurücksetzen",
+    "pinnedColumns": "Fixiert",
     "sortAsc": "Aufst.",
     "sortDesc": "Abst.",
     "hide": "Ausblenden"
   },
   "datePicker": {
+    "invalidDate": "Gib ein gültiges Datum ein.",
     "dateLabel": "Datum",
     "pick": "Datum auswählen",
+    "time": "Uhrzeit",
+    "done": "Fertig",
     "previousMonth": "Vorheriger Monat",
     "nextMonth": "Nächster Monat",
     "chooseMonth": "Monat auswählen",
     "chooseYear": "Jahr auswählen",
+    "chooseDecade": "Jahrzehnt wählen",
     "previousYear": "Vorheriges Jahr",
-    "nextYear": "Nächstes Jahr"
+    "nextYear": "Nächstes Jahr",
+    "previousDecade": "Vorheriges Jahrzehnt",
+    "nextDecade": "Nächstes Jahrzehnt",
+    "previousCentury": "Vorheriges Jahrhundert",
+    "nextCentury": "Nächstes Jahrhundert",
+    "dayPlaceholder": "tt",
+    "monthPlaceholder": "mm",
+    "yearPlaceholder": "jjjj"
   },
   "dateRange": {
+    "reversed": "Das Startdatum liegt nach dem Enddatum.",
     "pick": "Datumsbereich auswählen",
     "notSet": "Nicht festgelegt",
     "chooseCustom": "Benutzerdefinierten Datumsbereich auswählen",
@@ -207,6 +223,7 @@
     "typeToSearch": "Zum Suchen tippen"
   },
   "sheet": {
+    "back": "Zurück",
     "close": "Schließen"
   },
   "page": {

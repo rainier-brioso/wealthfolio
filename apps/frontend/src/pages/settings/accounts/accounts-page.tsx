@@ -1,9 +1,10 @@
-import { getPlatforms } from "@/features/wealthfolio-connect";
+import { getInstitutions } from "@/features/wealthfolio-connect";
 import { connectPagePath } from "@/features/wealthfolio-connect/lib/connect-url";
 import { useShowConnectAccountLink } from "@/features/wealthfolio-connect/hooks/use-show-connect-account-link";
 import { useAccounts } from "@/hooks/use-accounts";
 import { QueryKeys } from "@/lib/query-keys";
-import type { Account, Platform } from "@/lib/types";
+import type { Account, Institution } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useQuery } from "@tanstack/react-query";
 import {
   Button,
@@ -39,14 +40,14 @@ const SettingsAccountsPage = () => {
   const { accounts, isLoading } = useAccounts({ filterActive: false, includeArchived: true });
   const showConnectLink = useShowConnectAccountLink();
 
-  const { data: platforms } = useQuery<Platform[], Error>({
+  const { data: platforms } = useQuery<Institution[], Error>({
     queryKey: [QueryKeys.PLATFORMS],
-    queryFn: getPlatforms,
+    queryFn: getInstitutions,
   });
 
   // Create a map of platform ID to platform for quick lookup
   const platformMap = useMemo(() => {
-    if (!platforms) return new Map<string, Platform>();
+    if (!platforms) return new Map<string, Institution>();
     return new Map(platforms.map((p) => [p.id, p]));
   }, [platforms]);
 
@@ -71,9 +72,12 @@ const SettingsAccountsPage = () => {
     deleteAccountMutation.mutate(account.id);
   };
 
+  // Hide and Archive leave out `meta`, so a setting stored there since this page
+  // loaded is kept.
   const handleArchiveAccount = (account: Account, archive: boolean) => {
     updateAccountMutation.mutate({
       ...account,
+      meta: undefined,
       isArchived: archive,
     });
   };
@@ -81,6 +85,7 @@ const SettingsAccountsPage = () => {
   const handleHideAccount = (account: Account, hide: boolean) => {
     updateAccountMutation.mutate({
       ...account,
+      meta: undefined,
       isActive: !hide,
     });
   };
@@ -176,7 +181,24 @@ const SettingsAccountsPage = () => {
           actionsInline
         >
           {/* Mobile: icon button; Desktop: full button */}
-          <>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/settings/accounts/institutions"
+              className={cn(buttonVariants({ variant: "outline", size: "icon" }), "sm:hidden")}
+              aria-label={t("settings:institutions.title")}
+            >
+              <Icons.Landmark className="h-4 w-4" />
+            </Link>
+            <Link
+              to="/settings/accounts/institutions"
+              className={cn(
+                buttonVariants({ variant: "outline", size: "sm" }),
+                "hidden sm:inline-flex",
+              )}
+            >
+              <Icons.Landmark className="me-2 h-4 w-4" />
+              {t("settings:institutions.title")}
+            </Link>
             <Button
               data-testid="add-account-icon-button"
               size="icon"
@@ -195,7 +217,7 @@ const SettingsAccountsPage = () => {
               <Icons.Plus className="me-2 h-4 w-4" />
               {t("settings:accounts_add_button")}
             </Button>
-          </>
+          </div>
         </SettingsHeader>
         <Separator />
 
@@ -224,6 +246,7 @@ const SettingsAccountsPage = () => {
 
           <AnimatedToggleGroup<FilterType>
             size="sm"
+            className="max-sm:flex max-sm:w-full max-sm:[&>button]:flex-1"
             value={filter}
             onValueChange={setFilter}
             items={[

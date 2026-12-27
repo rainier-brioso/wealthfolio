@@ -1,5 +1,10 @@
 import { invoke, logger } from "#platform";
-import type { ImportPresetResult, RemovePresetResult, RulePresetSummary } from "../types/rule";
+import type {
+  ImportPresetResult,
+  RemovePresetResult,
+  RuleOffer,
+  RulePresetSummary,
+} from "../types/rule";
 
 export type { ImportPresetResult, RemovePresetResult, RulePresetSummary } from "../types/rule";
 
@@ -10,7 +15,19 @@ export {
   deleteCategorizationRule,
   rerunCategorizationRules,
   rerunCategorizationRulesDetailed,
+  previewCategorizationRule,
+  previewCategorizationRuleCounts,
 } from "../../../adapters/shared/spending";
+
+/** Null when there is no rule to offer. */
+export const getRuleOffer = async (activityId: string): Promise<RuleOffer | null> => {
+  try {
+    return await invoke<RuleOffer | null>("get_rule_offer", { activityId });
+  } catch (e) {
+    logger.error("Error finding a rule to offer.");
+    throw e;
+  }
+};
 
 export const listRulePresets = async (): Promise<RulePresetSummary[]> => {
   try {

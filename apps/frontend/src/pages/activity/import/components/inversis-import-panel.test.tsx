@@ -40,7 +40,6 @@ const account: Account = {
   id: "funds",
   name: "MyInvestor funds",
   accountType: AccountType.SECURITIES,
-  balance: 0,
   currency: "EUR",
   isDefault: false,
   isActive: true,

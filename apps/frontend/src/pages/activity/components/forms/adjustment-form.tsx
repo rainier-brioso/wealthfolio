@@ -14,7 +14,8 @@ import { Button } from "@wealthfolio/ui/components/ui/button";
 import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import type { TFunction } from "i18next";
 import { useMemo } from "react";
-import { FormProvider, useForm, type Resolver } from "react-hook-form";
+import { useForm, type Resolver } from "react-hook-form";
+import { ActivityFormProvider } from "./fields/activity-form-provider";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useActivityCurrency } from "../../hooks/use-activity-currency";
@@ -25,6 +26,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -89,6 +91,7 @@ export const createAdjustmentFormSchema = (t?: TFunction) =>
         .optional()
         .nullable(),
       comment: z.string().optional().nullable(),
+      description: z.string().optional(),
       currency: z
         .string({ error: msg(t, "activity:form.err_currency_required", "Currency is required.") })
         .min(1, {
@@ -155,8 +158,8 @@ export const createAdjustmentFormSchema = (t?: TFunction) =>
             path: ["assetId"],
             message: msg(
               t,
-              "activity:form.err_option_type_required",
-              "An option asset is required.",
+              "activity:form.err_option_contract_required",
+              "Choose the option contract that expired, not its underlying stock.",
             ),
           });
         }
@@ -291,7 +294,7 @@ export function AdjustmentForm({
   ];
 
   return (
-    <FormProvider {...form}>
+    <ActivityFormProvider {...form}>
       <form onSubmit={handleSubmit} className="space-y-4">
         <FormSection
           title={t("activity:type_adjustment")}
@@ -370,6 +373,7 @@ export function AdjustmentForm({
           baseCurrency={baseCurrency}
           showSubtype={!isCashMode}
         >
+          <DescriptionInput />
           <NotesInput
             name="comment"
             label={t("activity:form.label_notes")}
@@ -396,6 +400,6 @@ export function AdjustmentForm({
           </Button>
         </div>
       </form>
-    </FormProvider>
+    </ActivityFormProvider>
   );
 }

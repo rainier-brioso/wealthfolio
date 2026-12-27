@@ -26,6 +26,8 @@
   "auto_update_title": "Atualizações automáticas",
   "auto_update_enable": "Ativar a busca automática de atualizações",
   "auto_update_description": "Quando ativado, o Wealthfolio buscará atualizações automaticamente ao iniciar o aplicativo. Você também pode buscar atualizações manualmente pelo menu Ajuda.",
+  "return_method_title": "Método de rentabilidade",
+  "return_method_description": "Escolha a rentabilidade mostrada no Painel, nas suas contas e em Desempenho.",
   "auto_update_error_description": "Não foi possível atualizar as configurações de atualização automática. Tente novamente.",
   "database_encryption_title": "Criptografia do banco de dados",
   "database_encryption_enable": "Criptografar os dados armazenados",
@@ -80,10 +82,11 @@
   "accounts_operations_edit": "Editar",
   "accounts_delete_title": "Tem certeza que deseja excluir esta conta e as atividades relacionadas?",
   "accounts_delete_description": "Esta ação não pode ser desfeita.",
+  "accounts_broker_delete_description": "A sincronização da corretora vai adicionar esta conta novamente com o histórico que a sua corretora fornecer. Para removê-la de vez, exclua-a da sincronização no Connect.",
   "accounts_form_update_title": "Atualizar conta",
   "accounts_form_add_title": "Adicionar conta",
   "accounts_form_update_description": "Atualizar as informações da conta",
-  "accounts_form_add_description": "Adicione uma conta de investimento para acompanhá-la.",
+  "accounts_form_add_description": "Adicione uma conta para acompanhá-la.",
   "accounts_form_name_label": "Nome da conta",
   "accounts_form_name_placeholder": "Nome visível da conta",
   "accounts_form_group_label": "Grupo de contas",
@@ -99,8 +102,16 @@
   "limits_add_button": "Adicionar limite",
   "limits_add_aria": "Adicionar limite de aporte",
   "limits_current_year": "Ano atual ({{year}})",
+  "limits_future_years": "Próximos anos",
   "limits_previous_years": "Anos anteriores",
   "limits_show_previous": "Mostrar",
+  "limits_projected_badge": "Projetado",
+  "limits_projected_description": "Gerado automaticamente a partir do seu limite recorrente de {{year}}. Adicione-o para personalizar o valor deste ano.",
+  "limits_projected_add_button": "Adicionar este ano",
+  "limits_projected_add_aria": "Adicionar {{group}} para {{year}} ({{accounts}})",
+  "limits_no_accounts_selected": "Nenhuma conta selecionada",
+  "limits_choose_accounts": "Escolher contas",
+  "limits_accounts_more": "+{{number}} mais",
   "limits_empty_title": "Nenhum limite de aporte para {{year}}!",
   "limits_empty_description": "Você não tem nenhum limite de aporte para o ano atual. Comece adicionando seus limites de aporte.",
   "limits_add_first": "Adicionar um limite de aporte",
@@ -114,15 +125,12 @@
   "limits_delete_description": "Esta ação não pode ser desfeita.",
   "limits_form_update_title": "Atualizar limite de aporte",
   "limits_form_add_title": "Adicionar limite de aporte",
-  "limits_form_update_description": "Atualizar as informações do limite de aporte",
   "limits_form_add_description": "Adicione um novo limite de aporte.",
   "limits_form_group_name_label": "Nome do grupo",
   "limits_form_group_name_placeholder": "ex., TFSA, 401(k), RRSP",
-  "limits_form_group_name_description": "Nome do grupo de limite de aporte",
   "limits_form_group_name_required": "O nome do grupo é obrigatório",
   "limits_form_limit_amount_label": "Valor do limite",
   "limits_form_limit_amount_placeholder": "ex., 6.000,00",
-  "limits_form_limit_amount_description": "Valor máximo de aporte permitido",
   "limits_form_limit_amount_number": "O valor do limite deve ser um número positivo.",
   "limits_form_limit_amount_non_negative": "O valor do limite não pode ser negativo.",
   "limits_form_year_label": "Ano",
@@ -131,14 +139,17 @@
   "limits_form_start_date_label": "Data de início",
   "limits_form_end_date_label": "Data de fim",
   "limits_form_date_description": "As datas são definidas por padrão de 1º de janeiro a 31 de dezembro do ano selecionado",
+  "limits_form_recurring_label": "Repete todo ano",
+  "limits_form_recurring_description": "Mostra automaticamente um limite projetado para anos futuros com o mesmo valor, até que você adicione ou edite esse ano.",
+  "limits_form_accounts_label": "Contas consideradas",
+  "limits_form_accounts_description": "As contribuições para estas contas são contabilizadas neste limite.",
+  "limits_form_accounts_selected": "{{selected}} de {{total}} selecionadas",
+  "limits_form_accounts_search": "Pesquisar contas",
+  "limits_form_accounts_no_match": "Nenhuma conta corresponde à pesquisa.",
+  "limits_form_accounts_empty": "Nenhuma conta pode receber contribuições ainda.",
   "limits_form_updating": "Atualizando...",
   "limits_form_saving": "Salvando...",
   "limits_form_update_button": "Atualizar",
-  "limits_select_accounts": "Selecionar contas",
-  "limits_loading": "Carregando...",
-  "limits_contributed": "Aportado",
-  "limits_saving": "Salvando...",
-  "limits_save_selected_accounts": "Salvar contas selecionadas",
   "addons_info_title": "🔌 Extensões e complementos",
   "addons_info_description": "As extensões permitem ampliar o Wealthfolio com novas funções, análises personalizadas e funcionalidades adicionais para melhorar sua experiência de gestão financeira.",
   "addons_security_notice": "Aviso de segurança:",
@@ -176,17 +187,140 @@
   "export_title": "Exportação de dados",
   "export_description": "Guarde um backup da sua carteira ou exporte seus dados para usar em outro lugar.",
   "export_tab_backup": "Backups",
-  "export_section_description": "Exporte tipos de dados específicos em diferentes formatos para análise ou uso externo.",
-  "export_format_title": "Escolha seu formato preferido",
-  "export_format_csv_description": "Formato de planilha simples e amplamente compatível",
-  "export_format_json_description": "Dados estruturados para fácil acesso programático",
-  "export_customize_title": "Personalize sua exportação",
-  "export_type_accounts_description": "Suas contas financeiras",
-  "export_type_activities": "Atividades",
-  "export_type_activities_description": "Histórico e registros detalhados de transações",
-  "export_type_goals_description": "Metas financeiras e acompanhamento do progresso",
-  "export_type_portfolio_history": "Histórico da carteira",
-  "export_type_portfolio_history_description": "O desempenho da sua carteira ao longo do tempo, incluindo valorizações, ganhos e movimentos de fluxo de caixa.",
+  "data_export": {
+    "intro": "Arquivos legíveis para planilhas e outros aplicativos. Eles não podem ser restaurados no Wealthfolio: para mudar para outro dispositivo, use um backup.",
+    "all_title": "Exportar todos os seus dados",
+    "all_description_csv": "Um ZIP com um arquivo CSV para cada conjunto de dados e um README que os explica.",
+    "all_description_json": "Um arquivo JSON com cada conjunto de dados em uma seção.",
+    "all_info": "Projeções de metas e cronogramas de empréstimos não estão incluídos, pois mudam todos os dias. Exporte-os pela meta ou pelo empréstimo.",
+    "all_info_label": "Sobre as exportações de dados",
+    "all_button": "Exportar tudo",
+    "all_pending": "Exportando…",
+    "format_label": "Formato do arquivo",
+    "include_archived": "Incluir contas arquivadas",
+    "include_archived_help": "Adiciona as contas arquivadas com suas atividades, lotes e pagamentos de empréstimos.",
+    "dates_title": "Datas",
+    "start_date": "De",
+    "end_date": "Até",
+    "dates_help": "Limita atividades, vendas, preços, avaliações e históricos. Deixe em branco para incluir todas as datas.",
+    "date_order_error": "A data inicial é posterior à data final.",
+    "clear_dates": "Limpar datas",
+    "datasets_title": "Escolha o que exportar",
+    "datasets_description": "Baixe um conjunto de dados por vez.",
+    "groups": {
+      "accounts": "Contas e atividades",
+      "investments": "Investimentos",
+      "net-worth": "Patrimônio líquido",
+      "spending": "Gastos e orçamentos",
+      "planning": "Planejamento",
+      "organization": "Organização"
+    },
+    "datasets": {
+      "accounts": {
+        "name": "Contas",
+        "description": "Suas contas com o saldo mais recente, com as arquivadas marcadas"
+      },
+      "activities": {
+        "name": "Atividades",
+        "description": "Cada transação, com saldo em caixa e categoria de gasto"
+      },
+      "holdings": {
+        "name": "Posições",
+        "description": "Valor, custo e ganhos de cada posição"
+      },
+      "lots": {
+        "name": "Lotes",
+        "description": "Lotes abertos e fechados com seu custo de aquisição"
+      },
+      "realized-gains": {
+        "name": "Ganhos realizados",
+        "description": "Cada venda associada aos lotes que ela fechou"
+      },
+      "manual-prices": {
+        "name": "Preços manuais",
+        "description": "Preços que você informou para os ativos que você mesmo precifica"
+      },
+      "income": {
+        "name": "Rendimentos",
+        "description": "Dividendos e juros por mês, para cada conta"
+      },
+      "income-by-source": {
+        "name": "Rendimentos por fonte",
+        "description": "Rendimentos de cada posição, no total e por ano"
+      },
+      "assets-and-liabilities": {
+        "name": "Ativos e passivos",
+        "description": "Imóveis, veículos, objetos de valor e empréstimos, com as condições dos empréstimos"
+      },
+      "asset-valuations": {
+        "name": "Avaliações de ativos",
+        "description": "Cada valor que você registrou para esses ativos e passivos"
+      },
+      "loan-payments": {
+        "name": "Pagamentos de empréstimos",
+        "description": "Pagamentos vinculados a cada empréstimo"
+      },
+      "net-worth-history": {
+        "name": "Histórico do patrimônio líquido",
+        "description": "Patrimônio líquido diário: investimentos, outros ativos e passivos"
+      },
+      "portfolio-history": {
+        "name": "Histórico da carteira",
+        "description": "Valor diário de cada conta"
+      },
+      "budgets": {
+        "name": "Orçamentos",
+        "description": "Valores de cada período, com as configurações de transferência"
+      },
+      "budget-actuals": {
+        "name": "Orçamento vs realizado",
+        "description": "Orçado, gasto e restante por categoria, mês a mês"
+      },
+      "budget-groups": {
+        "name": "Grupos de orçamento",
+        "description": "Grupos e as categorias de cada um"
+      },
+      "spending-rules": {
+        "name": "Regras de categorização",
+        "description": "Regras que categorizam transações automaticamente"
+      },
+      "spending-events": {
+        "name": "Eventos",
+        "description": "Viagens e outros eventos, com quanto foi gasto em cada um"
+      },
+      "goals": {
+        "name": "Metas",
+        "description": "Configurações do plano, contas vinculadas e progresso"
+      },
+      "contribution-limits": {
+        "name": "Limites de aporte",
+        "description": "Limites e as contas que eles abrangem"
+      },
+      "portfolios": {
+        "name": "Carteiras",
+        "description": "Grupos de contas"
+      },
+      "categories": {
+        "name": "Categorias",
+        "description": "Todas as categorias de todas as classificações, incluindo gastos"
+      },
+      "classifications": {
+        "name": "Classificações de ativos",
+        "description": "A qual categoria cada ativo pertence"
+      }
+    },
+    "rows_one": "{{count}} linha",
+    "rows_other": "{{count}} linhas",
+    "rows_many": "{{count}} linhas",
+    "daily": "Valores diários",
+    "holdings_today": "Posições atuais",
+    "none_yet": "Nada ainda",
+    "download": "Baixar {{name}}",
+    "downloading": "Baixando {{name}}…",
+    "summary_error": "Não foi possível contar seus dados. Você ainda pode exportá-los.",
+    "empty": "Ainda não há nada para exportar neste conjunto de dados.",
+    "empty_all": "Ainda não há nada para exportar."
+  },
   "backup_title": "Backups locais",
   "backup_export_dialog_title": "Exportar backup",
   "backup_export_protected": "Com senha (recomendado)",
@@ -367,9 +501,6 @@
   "about_db_path": "Caminho do banco de dados",
   "about_copy_db_path": "Copiar o caminho do banco de dados",
   "about_copy_logs_dir": "Copiar o diretório de registros",
-  "export_type_holdings_description": "Posições atuais com dados de valorização, desempenho, alocação e instrumentos",
-  "export_exporting_item": "Exportando {{name}}...",
-  "export_export_item": "Exportar {{name}}",
   "backup_unknown_date": "Data desconhecida",
   "backup_creating_short": "Salvando backup…",
   "backup_empty_title": "Ainda não há backups",
@@ -387,6 +518,8 @@
     "no_search_results": "Nenhuma conta corresponde à sua busca.",
     "badge_archived": "Arquivada",
     "badge_hidden": "Oculta",
+    "badge_not_in_investments": "Fora de Investimentos",
+    "badge_not_in_net_worth": "Fora de Patrimônio líquido",
     "tracking_holdings": "Posições",
     "tracking_transactions": "Transações",
     "tracking_needs_setup": "Requer configuração",
@@ -400,7 +533,8 @@
     "operations_restore": "Restaurar",
     "archive_title": "Arquivar esta conta?",
     "archive_description": "Ao arquivá-la, esta conta será removida do histórico da sua carteira total e dos cálculos de patrimônio líquido. Os gráficos históricos serão recalculados sem os dados desta conta. Você pode restaurá-la mais tarde.",
-    "form_identity": "Identidade",
+    "form_tab_general": "Geral",
+    "form_tab_tracking": "Acompanhamento",
     "form_account_number_label": "Número da conta",
     "form_account_number_hint": "Um IBAN ou número da conta. Para um cartão, apenas os últimos 4 dígitos.",
     "form_account_number_synced": "Sincronizado a partir da sua corretora, por isso não pode ser alterado aqui.",
@@ -430,19 +564,41 @@
     "form_cost_basis_method_lifo_description": "As ações mais recentes são vendidas primeiro.",
     "form_cost_basis_method_hifo_description": "As ações compradas pelo maior preço são vendidas primeiro.",
     "form_cost_basis_method_changed": "Ao salvar, o histórico desta conta é recalculado.",
-    "form_visibility": "Visibilidade",
-    "form_hide_label": "Ocultar esta conta",
-    "form_hide_hint": "— mantida no Total e histórico",
-    "form_archive_label": "Arquivar esta conta",
-    "form_archive_hint": "— removida da carteira, pode ser restaurada depois",
+    "form_include_in": "Incluir em",
+    "form_include_in_investments_hint": "— valor, retornos e rendimentos",
+    "form_include_in_net_worth_hint": "— o que você tem e o que deve",
+    "form_include_in_spending_hint": "— relatórios e orçamentos",
     "mode_switch_title": "Mudar para o modo Transações",
-    "mode_switch_description": "O valor da sua conta e o histórico de desempenho serão reconstruídos completamente a partir das transações. Os instantâneos de posições existentes serão excluídos.",
+    "mode_switch_description": "O valor da sua conta e o histórico de desempenho serão reconstruídos completamente a partir das transações. Os instantâneos de posições existentes são mantidos, mas não são usados enquanto a conta acompanha transações; voltar para Posições os usa novamente.",
     "mode_switch_checklist_title": "Verifique se suas transações estão completas",
     "mode_switch_checklist_recorded": "Todas as compras, vendas, depósitos e saques estão registrados",
     "mode_switch_checklist_accurate": "As datas, quantidades e preços estão corretos",
     "mode_switch_checklist_gaps": "Lacunas no histórico causarão saldos e rentabilidades incorretos",
     "mode_switch_keep_holdings": "Manter posições",
-    "mode_switch_confirm": "Mudar para Transações"
+    "mode_switch_confirm": "Mudar para Transações",
+    "form_institution_none": "Sem instituição",
+    "form_institution_new": "Nova instituição…",
+    "form_institution_add": "Adicionar",
+    "form_institution_synced": "Definida pela corretora conectada.",
+    "form_institution_create_failed": "Não foi possível criar a instituição.",
+    "form_institution_hint": "O logotipo dela aparece nesta conta quando a conta não tem um próprio."
+  },
+  "institutions": {
+    "title": "Instituições",
+    "description": "Os bancos e corretoras onde estão suas contas.",
+    "add": "Adicionar instituição",
+    "edit": "Editar instituição",
+    "manage": "Gerenciar instituições",
+    "connected": "Conectada",
+    "actions": "Ações para {{name}}",
+    "name_taken": "Outra instituição já tem este nome.",
+    "save_failed": "Não foi possível salvar a instituição.",
+    "load_failed": "Não foi possível carregar as instituições.",
+    "empty_title": "Nenhuma instituição ainda",
+    "empty_description": "Adicione os bancos e corretoras que você usa e depois escolha-os nas suas contas.",
+    "delete_title": "Excluir {{name}}?",
+    "delete_description": "As contas são mantidas, sem instituição. O logotipo também é excluído.",
+    "delete_failed": "Não foi possível excluir a instituição."
   },
   "limits": {
     "day_left": "{{days}} d restantes"
@@ -689,6 +845,8 @@
     "css_selector_placeholder": ".price-value, [data-field='last']",
     "css_selector_help": "Aponte para o elemento que contém o preço. Os números são analisados automaticamente.",
     "headers_auth": "Cabeçalhos e autenticação (opcional)",
+    "credential_header": "Valor de {{header}}",
+    "credential_header_help": "Salve a chave de API ou o valor completo do cabeçalho (por exemplo, Bearer seguido da chave). Teste a fonte aqui e depois ative o provedor em Dados de mercado.",
     "headers_secret_help": "Prefixe __SECRET__ aos valores secretos para criptografá-los.",
     "map_response_fields": "Mapear campos da resposta",
     "map_hint_auto": "AUTO",
@@ -912,8 +1070,8 @@
     "back_to_settings": "Voltar às Configurações",
     "back_to_tracker": "Voltar ao controle de gastos",
     "breadcrumb_aria": "Caminho de navegação",
-    "import_prompt": "Tem um CSV de cartão de crédito ou banco? Importe atividades históricas para alimentar o controle.",
-    "import_csv": "Importar CSV",
+    "import_prompt": "Tem um CSV ou Excel de cartão de crédito ou banco? Importe atividades históricas para alimentar o controle.",
+    "import_csv": "Importar de arquivo",
     "section_sources": "Fontes",
     "section_sources_meta": "Quais contas alimentam o controle",
     "section_budgets": "Orçamentos",
@@ -921,7 +1079,7 @@
     "section_taxonomy": "Taxonomia",
     "section_taxonomy_meta": "Como as transações são classificadas",
     "section_automation": "Automação",
-    "section_automation_meta": "Rotule automaticamente as atividades por padrões de nome de transação",
+    "section_automation_meta": "Rotule automaticamente as atividades pelo texto ou beneficiário",
     "module": {
       "tracker_status_aria": "Status do controle",
       "tracking_active": "Controle ativo",
@@ -1026,10 +1184,10 @@
     "rules_overview": {
       "title": "Regras de categorização",
       "load_error": "Não foi possível carregar as regras.",
-      "empty_description": "Rotule automaticamente as transações por padrões de nome de transação.",
+      "empty_description": "Rotule automaticamente as transações pelo texto ou beneficiário.",
       "setup_cta": "Configurar regras",
       "open_aria": "Abrir as regras de categorização",
-      "description": "Gerencie padrões de expressões regulares que associam nomes de estabelecimentos a categorias.",
+      "description": "Gerencie as regras que rotulam as transações pelo texto ou beneficiário.",
       "stat_total": "Total de regras",
       "stat_regions": "Regiões instaladas",
       "stat_custom": "Regras personalizadas",
@@ -1073,7 +1231,33 @@
       "tab_income_many": "Receitas ({{count}})",
       "tab_savings_one": "Poupança ({{count}})",
       "tab_savings_other": "Poupança ({{count}})",
-      "tab_savings_many": "Poupança ({{count}})"
+      "tab_savings_many": "Poupança ({{count}})",
+      "merge": {
+        "description": "Mova todas as transações, regras e orçamentos de {{name}}.",
+        "history": "Os relatórios anteriores usarão a nova categoria. Esta ação não pode ser desfeita.",
+        "destination": "Mover para…",
+        "choose": "Escolher uma categoria",
+        "budgets": "Orçamentos · {{name}}",
+        "confirm": "Mover e eliminar",
+        "error": "A combinação falhou ou os dados mudaram. Atualize a pré-visualização, verifique o destino e tente novamente.",
+        "refresh": "Atualizar pré-visualização",
+        "none": "Nenhum destino elegível. Resolva as restrições abaixo ou crie uma categoria adequada.",
+        "blocked": {
+          "invalid_destination": "Escolha outra categoria na mesma lista de despesas, rendimentos ou poupanças.",
+          "children": "Mova ou combine primeiro as subcategorias. Não é possível combinar categorias com subcategorias.",
+          "asset_references": "Remova primeiro as classificações de ativos e as referências a objetivos de alocação.",
+          "category_rollover": "Remova primeiro as definições de transição guardadas de ambas as categorias, incluindo as desativadas.",
+          "group_rollover": "Desative a transição dos grupos de despesas afetados antes de mudar de grupo. É permitido combinar dentro do mesmo grupo.",
+          "exclusions": "A origem e o destino devem ter a mesma definição efetiva de «Excluir das despesas», incluindo exclusões herdadas.",
+          "budget_destination": "Esta categoria tem objetivos orçamentais. Ambas as categorias devem estar no nível superior para que continuem efetivos."
+        },
+        "period": "Mês",
+        "current": "Atual",
+        "added": "Adicionado",
+        "after": "Novo total",
+        "monthlyDefault": "Mensal padrão",
+        "budgetHint": "Os outros meses usam o valor mensal padrão."
+      }
     },
     "events": {
       "heading": "Eventos de gasto",
@@ -1101,7 +1285,7 @@
     },
     "rules": {
       "heading": "Regras de categorização",
-      "text": "Rotule automaticamente as atividades por padrões de nome de transação. Quando várias regras coincidem, a de maior prioridade prevalece.",
+      "text": "Rotule automaticamente as atividades pelo texto ou beneficiário. Quando várias regras coincidem, a de maior prioridade prevalece.",
       "load_error": "Não foi possível carregar as regras.",
       "rerun": "Executar regras novamente",
       "rerun_uncategorized": "Categorizar sem categoria",
@@ -1152,6 +1336,7 @@
   "fx_err_rate_negative": "A taxa deve ser um número não negativo.",
   "fx_err_source_required": "A fonte de dados é obrigatória",
   "fx_err_rate_invalid": "Insira uma taxa de câmbio válida.",
+  "fx_err_quote_unit": "{{code}} é uma subunidade de {{major}}. Insira a taxa em {{major}}.",
   "fx_from_currency": "Moeda de origem",
   "fx_to_currency": "Moeda de destino",
   "fx_select_currency": "Selecionar moeda",
@@ -1294,6 +1479,8 @@
     "scope_locked_title": "Requerido por Atividades: confirmar/gravar",
     "scope_locked_market_data_title": "Requerido por Dados de mercado: gravar",
     "scope_locked_classification_title": "Requerido por Classificação de ativos: aplicar/gravar",
+    "scope_locked_accounts_title": "Requerido por Contas: gravar",
+    "scope_locked_holdings_title": "Requerido por Posições: gravar",
     "dialog_scope_aria": "{{label}}: {{description}}",
     "token_label": "Token",
     "scope": {
@@ -1341,9 +1528,13 @@
         "label": "Classificação de ativos — Classificação: aplicar/gravar",
         "description": "Aplicar rascunhos de classificação revisados. Requer o escopo de sugestão."
       },
+      "market_data_configure": {
+        "label": "Configurar fontes de preços personalizadas",
+        "description": "Crie, edite e teste fontes públicas de dados de mercado. Configure as chaves de API no Wealthfolio."
+      },
       "market_data_write": {
         "label": "Dados de mercado: gravar",
-        "description": "Salvar preços (cotações) revisados de ativos existentes. Requer o escopo de posições (leitura)."
+        "description": "Salvar preços (cotações) revisados, atualizar ou substituir o histórico de preços de um ativo e mudar como ele é cotado: símbolo, bolsa, moeda de cotação, modo de cotação ou provedor de dados. Requer o escopo de posições (leitura)."
       },
       "spending_read": {
         "label": "Ver despesas",
@@ -1356,6 +1547,14 @@
       "budget_write": {
         "label": "Gerir orçamentos",
         "description": "Alterar orçamentos predefinidos e mensais, grupos, reservas e saldos transitados. Requer Ver despesas."
+      },
+      "accounts_write": {
+        "label": "Contas: gravar",
+        "description": "Criar contas e alterar nome, tipo, grupo, número, modo de acompanhamento e se estão ocultas ou arquivadas. Requer o escopo de contas (leitura)."
+      },
+      "holdings_write": {
+        "label": "Posições: gravar",
+        "description": "Salvar instantâneos de posições (posições e caixa em uma data) em contas que acompanham posições, e adicionar ativos alternativos e passivos. Requer o escopo de posições (leitura)."
       }
     },
     "preset": {
@@ -1611,15 +1810,6 @@
       "addingFailed": "Problema ao adicionar a taxa de câmbio: {{error}}",
       "deletingFailed": "Problema ao excluir a taxa de câmbio: {{error}}"
     },
-    "export": {
-      "empty": {
-        "accounts": "Não há contas disponíveis para exportar.",
-        "activities": "Não há transações disponíveis para exportar.",
-        "holdings": "Não há posições disponíveis para exportar.",
-        "goals": "Não há metas disponíveis para exportar.",
-        "portfolio-history": "Não há registros do histórico da carteira disponíveis para exportar."
-      }
-    },
     "providerUpdateFailed": "Não foi possível atualizar as configurações do provedor {{provider}}",
     "httpFailed": "A solicitação HTTP falhou.",
     "addonDownloadFailed": "Não foi possível baixar o complemento.",
@@ -1691,6 +1881,8 @@
       "performance_calculateHistory": "Calcular o histórico de desempenho",
       "performance_calculateSummary": "Calcular o resumo de desempenho",
       "performance_calculateAccountsSimple": "Calcular o desempenho básico das contas",
+      "allocation-targets_getAll": "Ver suas metas de alocação",
+      "allocation-targets_getDrift": "Comparar suas posições com uma meta de alocação",
       "currency_getAll": "Ver as taxas de câmbio",
       "currency_update": "Atualizar as taxas de câmbio",
       "currency_add": "Adicionar novas taxas de câmbio",
@@ -1740,12 +1932,18 @@
       "events_onUpdateError": "Monitorar erros de atualização da carteira",
       "events_onSyncStart": "Monitorar o início da sincronização de mercado",
       "events_onSyncComplete": "Monitorar a conclusão da sincronização de mercado",
-      "network_request": "Enviar solicitações de rede intermediadas"
+      "network_request": "Enviar solicitações de rede intermediadas",
+      "external-links_openExternal": "Abrir páginas no seu navegador",
+      "external-links_startRedirectFlow": "Abrir uma página de login e receber o resultado"
     },
     "categories": {
       "accounts": {
         "name": "Gerenciamento de contas",
         "description": "Acesso às informações e configurações das contas"
+      },
+      "allocation-targets": {
+        "name": "Metas de alocação",
+        "description": "Acesso somente de leitura às suas metas de alocação e à comparação das suas posições com essas metas"
       },
       "alternative-assets": {
         "name": "Ativos alternativos",
@@ -1818,7 +2016,39 @@
       "network": {
         "name": "Acesso à rede",
         "description": "Acesso a hosts HTTPS externos declarados por meio do intermediário de rede do aplicativo hospedeiro"
+      },
+      "external-links": {
+        "name": "Links externos",
+        "description": "Abrir páginas no seu navegador e receber o resultado de um login iniciado nele, apenas em hosts de rede aprovados"
       }
+    }
+  },
+  "limits_detail": {
+    "back": "Limites de contribuição",
+    "counted": "Contribuições contabilizadas",
+    "annual_limit": "Valor do limite",
+    "remaining": "Margem restante",
+    "used_percent": "{{percent}} usado",
+    "period_ends": "Fim do período",
+    "over": "Limite excedido",
+    "activities": "Movimentos de contribuição",
+    "group_counted": "Contribuições",
+    "group_not_counted": "Não contabilizado automaticamente",
+    "group_not_counted_hint": "Transferências internas nunca contam. Se o dinheiro veio de fora das suas contas, edite a atividade e marque-a como externa.",
+    "edit_activity": "Editar atividade",
+    "edit_activity_aria": "Editar {{activity}}",
+    "edit_activity_error": "Não foi possível abrir esta atividade. Tente novamente.",
+    "count_activity": "Contabilizar {{activity}} neste limite",
+    "activity_unchanged": "Apenas a utilização deste limite muda. Os movimentos da conta permanecem inalterados.",
+    "save_success": "Tratamento da contribuição guardado.",
+    "save_error": "Não foi possível guardar o tratamento da contribuição.",
+    "load_error": "Não foi possível carregar este limite de contribuição.",
+    "no_activities": "Sem movimentos de contribuição neste período.",
+    "treatments": {
+      "counted": "Contabilizado",
+      "excludedByUser": "Excluído por si",
+      "internalTransfer": "Transferência interna",
+      "notExternal": "Não marcado como externo"
     }
   }
 }

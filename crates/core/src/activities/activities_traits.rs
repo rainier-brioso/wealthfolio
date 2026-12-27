@@ -32,9 +32,10 @@ pub trait ActivityRepositoryTrait: Send + Sync {
         activities.retain(|activity| requested.contains(activity.id.as_str()));
         Ok(activities)
     }
+    /// Reads an opaque persisted group ID verbatim; whitespace is not canonicalized.
     fn get_activities_by_source_group_id(&self, source_group_id: &str) -> Result<Vec<Activity>> {
-        let group_id = source_group_id.trim();
-        if group_id.is_empty() {
+        let group_id = source_group_id;
+        if group_id.trim().is_empty() {
             return Ok(Vec::new());
         }
 
@@ -182,6 +183,7 @@ pub trait ActivityRepositoryTrait: Send + Sync {
         date_to: Option<NaiveDate>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse>;
     #[allow(clippy::too_many_arguments)]
     fn search_activities_in_utc_range(
@@ -197,6 +199,7 @@ pub trait ActivityRepositoryTrait: Send + Sync {
         date_to_utc_exclusive: Option<DateTime<Utc>>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse> {
         let date_from = date_from_utc.map(|dt| dt.date_naive());
         let date_to =
@@ -214,7 +217,21 @@ pub trait ActivityRepositoryTrait: Send + Sync {
             date_to,
             instrument_type_filter,
             activity_id_filter,
+            asset_id_filter,
         )
+    }
+    /// Every activity for a data export, newest first, within an exact UTC
+    /// window. Unlike `search_activities`, rows of archived accounts are
+    /// included when `include_archived` is set.
+    fn export_activities(
+        &self,
+        _include_archived: bool,
+        _date_from_utc: Option<DateTime<Utc>>,
+        _date_to_utc_exclusive: Option<DateTime<Utc>>,
+    ) -> Result<ActivitySearchResponse> {
+        Err(crate::Error::Unexpected(
+            "This activity repository does not support data exports".to_string(),
+        ))
     }
     async fn create_activity(&self, new_activity: NewActivity) -> Result<Activity>;
     async fn update_activity(&self, activity_update: ActivityUpdate) -> Result<Activity>;
@@ -378,6 +395,25 @@ pub trait ActivityRepositoryTrait: Send + Sync {
         idempotency_keys: &[String],
     ) -> Result<HashMap<String, String>>;
 
+    /// Of the given activities, the CSV imports keyed before activities had a
+    /// description: their keys hashed the text column the import mapped
+    /// first, which may have been a notes column. Decided by the row's import
+    /// run, which records `description_keys` since then and travels with the
+    /// row; no edit changes it. Older imports linked no run, so a row without
+    /// one counts. A repository without that history has none.
+    fn imported_before_description(&self, activity_ids: &[String]) -> Result<HashSet<String>> {
+        let _ = activity_ids;
+        Ok(HashSet::new())
+    }
+
+    /// The payee names the given activities' sources gave, by activity. They
+    /// are part of an imported row's key but not of the activity. A repository
+    /// that stores none has none.
+    fn imported_payee_names(&self, activity_ids: &[String]) -> Result<HashMap<String, String>> {
+        let _ = activity_ids;
+        Ok(HashMap::new())
+    }
+
     /// Upserts multiple activities (insert or update on conflict by ID or idempotency_key).
     /// Respects is_user_modified flag - skips updates to user-modified activities.
     ///
@@ -425,6 +461,7 @@ pub trait ActivityServiceTrait: Send + Sync {
         date_to: Option<NaiveDate>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse>;
     #[allow(clippy::too_many_arguments)]
     fn search_activities_in_utc_range(
@@ -440,6 +477,7 @@ pub trait ActivityServiceTrait: Send + Sync {
         date_to_utc_exclusive: Option<DateTime<Utc>>,
         instrument_type_filter: Option<Vec<String>>,
         activity_id_filter: Option<Vec<String>>,
+        asset_id_filter: Option<Vec<String>>,
     ) -> Result<ActivitySearchResponse> {
         let date_from = date_from_utc.map(|dt| dt.date_naive());
         let date_to =
@@ -457,7 +495,20 @@ pub trait ActivityServiceTrait: Send + Sync {
             date_to,
             instrument_type_filter,
             activity_id_filter,
+            asset_id_filter,
         )
+    }
+    /// Every activity for a data export, newest first, within an exact UTC
+    /// window, optionally including the rows of archived accounts.
+    fn export_activities(
+        &self,
+        _include_archived: bool,
+        _date_from_utc: Option<DateTime<Utc>>,
+        _date_to_utc_exclusive: Option<DateTime<Utc>>,
+    ) -> Result<ActivitySearchResponse> {
+        Err(crate::Error::Unexpected(
+            "This activity service does not support data exports".to_string(),
+        ))
     }
     /// Fills each row's cash balance: the cash after the row for cash or
     /// credit-card accounts that hold no securities, the cash at the end of
@@ -475,6 +526,13 @@ pub trait ActivityServiceTrait: Send + Sync {
         account_id: String,
         context_kind: String,
     ) -> Result<ImportMappingData>;
+    /// The mapping saved for the account, or `None` where `get_import_mapping`
+    /// fills in the default.
+    fn get_saved_import_mapping(
+        &self,
+        account_id: String,
+        context_kind: String,
+    ) -> Result<Option<ImportMappingData>>;
     fn list_import_templates(&self) -> Result<Vec<ImportTemplateData>>;
     fn get_import_template(&self, template_id: String) -> Result<ImportTemplateData>;
     async fn create_activity(&self, activity: NewActivity) -> Result<Activity>;
@@ -543,6 +601,10 @@ pub trait ActivityServiceTrait: Send + Sync {
         &self,
         request: UnlinkedTransfersRequest,
     ) -> Result<UnlinkedTransfers>;
+    /// The Match transfers review over the transfers the Health Center
+    /// reports: pairs certain enough to link together, and the rest with
+    /// their candidates. Runs off the async workers.
+    async fn review_transfer_matches(&self) -> Result<TransferMatchReview>;
     async fn save_internal_transfer_pair(
         &self,
         request: InternalTransferPairRequest,
@@ -556,6 +618,13 @@ pub trait ActivityServiceTrait: Send + Sync {
         activity_a_id: String,
         activity_b_id: String,
     ) -> Result<(Activity, Activity)>;
+    /// Links each posted pair as `link_transfer_activities` does, on its own:
+    /// a failing pair is reported and the others still go through. One
+    /// activities-changed event covers every linked pair.
+    async fn link_transfer_pairs(
+        &self,
+        pairs: Vec<TransferPairLinkRequest>,
+    ) -> Result<LinkTransferPairsResult>;
     async fn unlink_transfer_activities(
         &self,
         activity_a_id: String,
@@ -602,11 +671,11 @@ pub trait ActivityServiceTrait: Send + Sync {
     ) -> Result<HashMap<String, String>>;
 
     /// Parses CSV content with the given configuration.
-    fn parse_csv(
+    fn parse_statement(
         &self,
         content: &[u8],
         config: &super::csv_parser::ParseConfig,
-    ) -> Result<super::csv_parser::ParsedCsvResult>;
+    ) -> Result<super::csv_parser::ParsedStatement>;
 
     /// Upserts multiple activities (insert or update on conflict).
     /// Used by broker sync to efficiently sync activities.

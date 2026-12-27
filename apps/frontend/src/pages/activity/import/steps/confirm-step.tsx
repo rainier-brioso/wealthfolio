@@ -8,7 +8,6 @@ import { Icons, type Icon } from "@wealthfolio/ui/components/ui/icons";
 import { ProgressIndicator } from "@wealthfolio/ui/components/ui/progress-indicator";
 import {
   useImportContext,
-  nextStep,
   prevStep,
   setImportResult,
   setStep,
@@ -17,6 +16,14 @@ import {
 } from "../context";
 import { useActivityImportMutations } from "../hooks/use-activity-import-mutations";
 import { ImportAlert } from "../components/import-alert";
+import { PhoneStepBar } from "../components/phone-step-bar";
+import {
+  PhoneSummaryGroup,
+  PhoneSummaryLead,
+  PhoneSummaryRow,
+} from "../components/phone-summary-rows";
+import { useAccounts } from "@/hooks/use-accounts";
+import { useIsMobileViewport } from "@/hooks/use-platform";
 import { createAsset } from "@/adapters";
 import { draftToActivityImport } from "../utils/draft-utils";
 import { hasPartialSourceOperation } from "../utils/source-operation-groups";
@@ -59,7 +66,17 @@ function hasDuplicateWarning(draft: DraftActivity): boolean {
 // Helper Functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-function computeSummary(draftActivities: DraftActivity[]): ImportSummary {
+/** Left-out reason for a duplicate not marked "import anyway": the backend drops it. */
+const DROPPED_DUPLICATE = "DroppedDuplicate";
+
+/**
+ * `dropDuplicates` counts only what the import adds: a duplicate not marked
+ * "import anyway" is left out, as the backend does.
+ */
+function computeSummary(
+  draftActivities: DraftActivity[],
+  { dropDuplicates = false }: { dropDuplicates?: boolean } = {},
+): ImportSummary {
   const summary: ImportSummary = {
     total: draftActivities.length,
     toImport: 0,
@@ -99,6 +116,12 @@ function computeSummary(draftActivities: DraftActivity[]): ImportSummary {
         break;
       }
       case "duplicate": {
+        if (dropDuplicates && !draft.forceImport) {
+          summary.skipped++;
+          summary.bySkipReason[DROPPED_DUPLICATE] =
+            (summary.bySkipReason[DROPPED_DUPLICATE] ?? 0) + 1;
+          break;
+        }
         summary.toImport++;
         summary.duplicates++;
         if (draft.forceImport) {
@@ -216,6 +239,8 @@ function translateSkipReason(t: TFunction, reason: string): string {
       return t("activity:import.confirm.validationError");
     case "Skipped":
       return t("activity:import.review.skipReason");
+    case DROPPED_DUPLICATE:
+      return t("activity:import.review.statusDuplicates");
     default:
       return reason;
   }
@@ -260,14 +285,20 @@ export function ConfirmStep() {
         }
       }
 
-      const frontendSkipped = summary.skipped + summary.errors;
-      try {
-        await saveImportSourceQuotes(state.sourceImport?.quotes ?? [], sourceQuoteDrafts.current, {
-          allowActivityPrices: true,
-        });
-      } catch {
-        setImportError(t("activity:import.santander.quoteError"));
-        return;
+      // Rows never sent; dropped duplicates are sent, and the backend counts them itself.
+      const frontendSkipped =
+        summary.skipped + summary.errors - (summary.bySkipReason[DROPPED_DUPLICATE] ?? 0);
+      // Source imports can carry closing quotes the source panels captured.
+      // CSV imports have none, so their result dispatch stays synchronous.
+      if (state.sourceImport) {
+        try {
+          await saveImportSourceQuotes(state.sourceImport.quotes ?? [], sourceQuoteDrafts.current, {
+            allowActivityPrices: true,
+          });
+        } catch {
+          setImportError(t("activity:import.santander.quoteError"));
+          return;
+        }
       }
       dispatch(
         setImportResult({
@@ -283,18 +314,40 @@ export function ConfirmStep() {
           errorMessage: result.summary.errorMessage,
         }),
       );
-      dispatch(nextStep());
+      // The result, not the step after this one: Back may have moved the wizard while the write ran
+      dispatch(setStep("result"));
     },
     onError: (error) => {
       setImportError(error);
+      // Something changed since the check (such as a deleted account): back
+      // on Review, Continue must check again to show which rows it affects.
+      dispatch({ type: "MARK_VALIDATED", payload: null });
     },
   });
 
   const isProcessing = confirmImportMutation.isPending || isPreparingAssets;
 
-  const summary = useMemo(() => computeSummary(state.draftActivities), [state.draftActivities]);
+  const isPhone = useIsMobileViewport();
+  // Phones count what the import adds; the desktop tiles keep their counts.
+  const summary = useMemo(
+    () => computeSummary(state.draftActivities, { dropDuplicates: isPhone }),
+    [state.draftActivities, isPhone],
+  );
 
   const skippedTotal = summary.skipped + summary.errors;
+
+  const { accounts } = useAccounts({ filterActive: false });
+  // The account the activities go to, when they all go to one.
+  const targetAccountName = useMemo(() => {
+    const targetIds = new Set(
+      state.draftActivities
+        .filter((d) => d.status === "valid" || d.status === "warning" || d.status === "duplicate")
+        .map((d) => d.accountId || state.accountId),
+    );
+    if (targetIds.size !== 1) return undefined;
+    const [targetId] = targetIds;
+    return accounts.find((account) => account.id === targetId)?.name;
+  }, [accounts, state.accountId, state.draftActivities]);
 
   const persistCreatedAssets = (assetIdByKey: Record<string, string>) => {
     const createdKeys = Object.keys(assetIdByKey);
@@ -318,7 +371,9 @@ export function ConfirmStep() {
       };
     });
 
-    dispatch({ type: "SET_VALIDATED_DRAFT_ACTIVITIES", payload: nextDrafts });
+    // The check ran before these assets existed: a check of their ids can
+    // differ (such as the quote currency it copies), so ask for a new one.
+    dispatch({ type: "SET_DRAFT_ACTIVITIES", payload: nextDrafts });
     dispatch({
       type: "SET_ASSET_PREVIEW_ITEMS",
       payload: state.assetPreviewItems.map((item) => {
@@ -443,6 +498,100 @@ export function ConfirmStep() {
             </Button>
           </div>
         </ImportAlert>
+      </div>
+    );
+  }
+
+  const importLabel = t("activity:import.confirm.importActivities", { count: summary.toImport });
+  const processingLabel = isPreparingAssets
+    ? t("activity:import.confirm.preparingAssets")
+    : t("activity:import.confirm.importing");
+  const progressIndicator = (
+    <ProgressIndicator
+      title={t("activity:import.confirm.progressTitle")}
+      description={t("activity:import.confirm.progressDescription")}
+      message={t("activity:import.confirm.progressMessage")}
+      isLoading={isProcessing}
+      open={isProcessing}
+    />
+  );
+  const sortedTypes = Object.entries(summary.byType).sort((a, b) => b[1] - a[1]);
+  const sortedSkipReasons = Object.entries(summary.bySkipReason).sort((a, b) => b[1] - a[1]);
+
+  // Phones: one number, the counts as stacked rows, and Import in the sticky bar.
+  if (isPhone) {
+    return (
+      <div className="flex flex-col gap-5">
+        <PhoneSummaryLead
+          value={summary.toImport}
+          label={
+            targetAccountName
+              ? t("activity:import.phone.confirm.addedTo", {
+                  count: summary.toImport,
+                  account: targetAccountName,
+                })
+              : t("activity:import.phone.confirm.willBeAdded", { count: summary.toImport })
+          }
+          detail={t("activity:import.phone.confirm.fromRows", { count: summary.total })}
+        />
+
+        {summary.toImport === 0 ? (
+          <ImportAlert
+            variant="warning"
+            title={t("activity:import.confirm.noActivitiesTitle")}
+            description={t("activity:import.confirm.noActivitiesDescription")}
+          />
+        ) : summary.warnings > 0 ? (
+          <ImportAlert
+            variant="warning"
+            title={t("activity:import.confirm.warningsDescription", { count: summary.warnings })}
+          />
+        ) : summary.forcedDuplicates > 0 ? (
+          <ImportAlert
+            variant="warning"
+            title={t("activity:import.confirm.forcedDuplicatesDescription", {
+              count: summary.forcedDuplicates,
+            })}
+          />
+        ) : null}
+
+        {skippedTotal > 0 && (
+          <PhoneSummaryGroup
+            title={t("activity:import.phone.confirm.leftOut")}
+            total={skippedTotal}
+          >
+            {sortedSkipReasons.map(([reason, count]) => (
+              <PhoneSummaryRow key={reason} label={translateSkipReason(t, reason)} value={count} />
+            ))}
+          </PhoneSummaryGroup>
+        )}
+
+        {sortedTypes.length > 0 && (
+          <PhoneSummaryGroup title={t("activity:import.confirm.byActivityType")}>
+            {sortedTypes.map(([type, count]) => {
+              const config = getActivityTypeConfig(type);
+              const IconComponent = config.icon;
+              return (
+                <PhoneSummaryRow
+                  key={type}
+                  icon={<IconComponent className={`h-4 w-4 shrink-0 ${config.color}`} />}
+                  label={t(config.labelKey)}
+                  value={count}
+                />
+              );
+            })}
+          </PhoneSummaryGroup>
+        )}
+
+        {progressIndicator}
+
+        <PhoneStepBar
+          primaryLabel={importLabel}
+          onPrimary={() => void handleImport()}
+          primaryDisabled={summary.toImport === 0}
+          isLoading={isProcessing}
+          loadingLabel={processingLabel}
+        />
       </div>
     );
   }

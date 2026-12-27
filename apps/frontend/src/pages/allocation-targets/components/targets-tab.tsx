@@ -260,7 +260,7 @@ function SellProtectionSection({
   holdings: {
     id: string;
     instrument?: { id: string; symbol: string; name?: string | null } | null;
-    marketValue: { base: number };
+    marketValue: { base: number | null };
   }[];
   accounts: { id: string; name: string }[];
 }) {
@@ -281,7 +281,7 @@ function SellProtectionSection({
   );
 
   const uniqueAssets = holdings.reduce<
-    { assetId: string; symbol: string; name: string; value: number }[]
+    { assetId: string; symbol: string; name: string; value: number | null }[]
   >((acc, h) => {
     if (!h.instrument) return acc;
     if (acc.some((a) => a.assetId === h.instrument!.id)) return acc;
@@ -302,7 +302,9 @@ function SellProtectionSection({
         a.symbol.toLowerCase().includes(assetSearch.toLowerCase()) ||
         a.name.toLowerCase().includes(assetSearch.toLowerCase()),
     )
-    .sort((a, b) => b.value - a.value);
+    .sort((a, b) =>
+      a.value == null ? (b.value == null ? 0 : 1) : b.value == null ? -1 : b.value - a.value,
+    );
 
   const protectedAssets = uniqueAssets.filter((a) => protectedAssetIds.has(a.assetId));
   const availableAccounts = accounts.filter((a) => !protectedAccountIds.has(a.id));
@@ -521,7 +523,8 @@ function TargetEditor({
   const { data: existingWeightsData, isLoading: existingWeightsLoading } =
     useAllocationTargetWeights(target?.id ?? null);
   const targetConstraintsQuery = useTargetConstraints(target?.id);
-  const { holdings } = useHoldings(accountScope);
+  const holdingsQuery = useHoldings(accountScope);
+  const holdings = holdingsQuery.isComplete ? holdingsQuery.holdings : [];
   const [constraintsDraft, setConstraintsDraft] = useState<AllocationTargetConstraint[]>([]);
   const constraintsDraftLoaded = React.useRef(false);
 
@@ -1071,7 +1074,7 @@ function TargetEditor({
                     { value: "allow_sells", label: t("allocation:editor.reductionsOn") },
                   ]}
                   rounded="lg"
-                  className="bg-muted/30 [&_button:has(>div)]:text-primary-foreground [&_button:not(:has(>div))]:text-muted-foreground [&_button>div]:bg-primary w-full border [&_button]:flex-1 [&_button]:py-2 [&_button]:text-xs"
+                  className="bg-muted/30 [&_button]:text-muted-foreground [&_button[aria-pressed=true]]:text-primary-foreground [&>[data-slot=segmented-thumb]]:bg-primary w-full border [&_button]:flex-1 [&_button]:py-2 [&_button]:text-xs"
                 />
                 <p className="text-muted-foreground text-2xs mt-2 leading-relaxed">
                   {allowSells
@@ -1095,7 +1098,7 @@ function TargetEditor({
                     { value: "whole", label: t("allocation:editor.wholeShares") },
                   ]}
                   rounded="lg"
-                  className="bg-muted/30 [&_button:has(>div)]:text-primary-foreground [&_button:not(:has(>div))]:text-muted-foreground [&_button>div]:bg-primary w-full border [&_button]:flex-1 [&_button]:py-2 [&_button]:text-xs"
+                  className="bg-muted/30 [&_button]:text-muted-foreground [&_button[aria-pressed=true]]:text-primary-foreground [&>[data-slot=segmented-thumb]]:bg-primary w-full border [&_button]:flex-1 [&_button]:py-2 [&_button]:text-xs"
                 />
                 <p className="text-muted-foreground text-2xs mt-2 leading-relaxed">
                   {wholeSharesOnly

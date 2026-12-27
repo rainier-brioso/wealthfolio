@@ -37,6 +37,9 @@ expression: snapshot
       "currency": {
         "type": "string"
       },
+      "exchangeMic": {
+        "type": "string"
+      },
       "fee": {
         "type": "number"
       },
@@ -44,6 +47,9 @@ expression: snapshot
         "type": "number"
       },
       "notes": {
+        "type": "string"
+      },
+      "payee": {
         "type": "string"
       },
       "quantity": {

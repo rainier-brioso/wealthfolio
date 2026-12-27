@@ -1,7 +1,11 @@
+import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AccountScope, Holding } from "@/lib/types";
+import { useAccounts } from "@/hooks/use-accounts";
+import { AccountPurpose } from "@/lib/constants";
+import { AccountScope, HoldingsListResponse } from "@/lib/types";
 import { getHoldingsList } from "@/adapters";
 import { QueryKeys } from "@/lib/query-keys";
+import { isHoldingsScopeReady } from "@/lib/holdings-scope";
 
 interface UseHoldingsOptions {
   includeClosed?: boolean;
@@ -31,19 +35,56 @@ export function useHoldings(accountFilter: AccountScope, options: UseHoldingsOpt
   })();
   const isEnabled = hasValidScope && (options.enabled ?? true);
 
-  const {
-    data: holdings = [],
-    dataUpdatedAt,
-    isLoading,
-    isError,
-    error,
-  } = useQuery<Holding[], Error>({
+  const { data, dataUpdatedAt, isLoading, isFetching, isError, error } = useQuery<
+    HoldingsListResponse,
+    Error
+  >({
     queryKey: [QueryKeys.HOLDINGS, accountFilter, { includeClosed }],
     queryFn: () => getHoldingsList(accountFilter, { includeClosed }),
     enabled: isEnabled,
   });
 
-  return { holdings, dataUpdatedAt, isLoading, isError, error };
+  const holdings = data?.holdings ?? [];
+  const incompleteAccounts = data?.incompleteAccounts ?? [];
+  const isUnavailable =
+    isError || incompleteAccounts.some((account) => account.status === "unavailable");
+  // Accounts mid-calculation keep their last holdings in the response.
+  const isComplete =
+    data !== undefined && !isUnavailable && isHoldingsScopeReady(incompleteAccounts);
+  const isUpdating = incompleteAccounts.some((account) => account.status === "pending");
+  const scopeError = error ?? (isUnavailable ? new Error("Holdings are unavailable") : null);
+  return {
+    holdings,
+    incompleteAccounts,
+    isComplete,
+    isUpdating,
+    isUnavailable,
+    dataUpdatedAt,
+    isLoading,
+    isFetching,
+    isError: isUnavailable,
+    error: scopeError,
+  };
+}
+
+/**
+ * Holdings of every account, also those left out of Investments: for a security's own
+ * page and searches, which `{ type: "all" }` would answer for the Investments totals.
+ */
+export function useEveryAccountHoldings(options: { includeClosed?: boolean } = {}) {
+  const { accounts, isLoading: isLoadingAccounts } = useAccounts({
+    filterActive: false,
+    accountPurpose: AccountPurpose.HOLDINGS,
+  });
+  const scope = useMemo<AccountScope>(
+    () =>
+      accounts.length > 0
+        ? { type: "accounts", accountIds: accounts.map((account) => account.id) }
+        : { type: "all" },
+    [accounts],
+  );
+  const query = useHoldings(scope, { ...options, enabled: !isLoadingAccounts });
+  return { ...query, isLoading: isLoadingAccounts || query.isLoading };
 }
 
 export function useHoldingsWithClosedProbe(
@@ -54,6 +95,7 @@ export function useHoldingsWithClosedProbe(
   const shouldProbeClosedPositions =
     options.probeClosedWhenEmpty &&
     !options.includeClosed &&
+    primaryQuery.isComplete &&
     !primaryQuery.isLoading &&
     primaryQuery.holdings.length === 0;
   const closedProbeQuery = useHoldings(accountFilter, {

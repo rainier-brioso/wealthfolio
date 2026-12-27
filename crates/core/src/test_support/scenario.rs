@@ -177,6 +177,10 @@ pub struct AssetSpec {
     /// derives from `kind`, so both harnesses read a fixture the same way.
     #[serde(default)]
     pub alternative: bool,
+    /// The engine harness's expiration fact for an option contract; core
+    /// reads it from the asset's OCC symbol, as it does in the app.
+    #[serde(default)]
+    pub option_expiration: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -765,6 +769,7 @@ impl Scenario {
                     cash_total_account_currency: cash_in_account_currency,
                     cash_total_base_currency: Decimal::ZERO,
                     calculated_at: stamp_utc.naive_utc(),
+                    base_currency: None,
                     source: parse_enum::<SnapshotSource>(&spec.source, "source"),
                 }
             })
@@ -806,6 +811,7 @@ impl FactLookup<'_> {
             .clone()
             .unwrap_or_else(|| self.account_currency[spec.account.as_str()].to_string());
         Activity {
+            description: None,
             id: spec.id.clone(),
             account_id: spec.account.clone(),
             asset_id: spec.asset.clone(),

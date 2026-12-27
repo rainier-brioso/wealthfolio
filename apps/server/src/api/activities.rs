@@ -11,8 +11,10 @@ use wealthfolio_core::activities::{
     import_type, Activity, ActivityBulkMutationRequest, ActivityBulkMutationResult, ActivityImport,
     ActivitySearchResponse, ActivitySplitEffect, ActivityUpdate, ConvertToTransferRequest,
     ImportActivitiesResult, ImportAssetCandidate, ImportAssetPreviewItem, ImportMappingData,
-    ImportTemplateData, InternalTransferPairRequest, InternalTransferPairResponse, NewActivity,
-    ParseConfig, ParsedCsvResult, TransferMatchCandidate, TransferMatchCandidateRequest,
+    ImportTemplateData, InternalTransferPairRequest, InternalTransferPairResponse,
+    InterpretStatementRequest, InterpretedStatement, LinkTransferPairsResult, NewActivity,
+    ParseConfig, ParsedStatement, TransferMatchCandidate, TransferMatchCandidateRequest,
+    TransferMatchReview, TransferPairLinkRequest,
 };
 use wealthfolio_core::utils::time_utils::{
     local_date_range_utc_bounds, parse_user_timezone_or_default,
@@ -57,6 +59,8 @@ struct ActivitySearchBody {
     instrument_type_filter: Option<StringOrVec>,
     #[serde(rename = "activityIdFilter")]
     activity_id_filter: Option<StringOrVec>,
+    #[serde(rename = "assetIdFilter")]
+    asset_id_filter: Option<StringOrVec>,
     /// Cash balance after each row, for one cash or credit-card account.
     #[serde(rename = "includeCashBalances")]
     include_cash_balances: Option<bool>,
@@ -92,6 +96,11 @@ async fn search_activities(
         Some(StringOrVec::Many(v)) => Some(v),
         None => None,
     };
+    let asset_ids: Option<Vec<String>> = match body.asset_id_filter {
+        Some(StringOrVec::One(s)) => Some(vec![s]),
+        Some(StringOrVec::Many(v)) => Some(v),
+        None => None,
+    };
     // Parse date filters
     let date_from_parsed = parse_date_optional(body.date_from, "dateFrom")?;
     let date_to_parsed = parse_date_optional(body.date_to, "dateTo")?;
@@ -116,6 +125,7 @@ async fn search_activities(
         date_to_utc_exclusive,
         instrument_types,
         activity_ids,
+        asset_ids,
     )?;
     if body.include_cash_balances.unwrap_or(false) {
         state
@@ -211,6 +221,14 @@ async fn find_transfer_match_candidates(
     Ok(Json(candidates))
 }
 
+async fn review_transfer_matches(
+    axum::Extension(state): axum::Extension<Arc<AppState>>,
+) -> ApiResult<Json<TransferMatchReview>> {
+    Ok(Json(
+        state.activity_service.review_transfer_matches().await?,
+    ))
+}
+
 async fn save_internal_transfer_pair(
     axum::Extension(state): axum::Extension<Arc<AppState>>,
     Json(request): Json<InternalTransferPairRequest>,
@@ -265,6 +283,26 @@ async fn link_transfer_activities(
     state.health_service.clear_cache().await;
     // Domain events handle portfolio recalculation
     Ok(Json(pair))
+}
+
+#[derive(serde::Deserialize)]
+struct LinkTransferPairsBody {
+    pairs: Vec<TransferPairLinkRequest>,
+}
+
+async fn link_transfer_pairs(
+    axum::Extension(state): axum::Extension<Arc<AppState>>,
+    Json(body): Json<LinkTransferPairsBody>,
+) -> ApiResult<Json<LinkTransferPairsResult>> {
+    let result = state
+        .activity_service
+        .link_transfer_pairs(body.pairs)
+        .await?;
+    if !result.linked.is_empty() {
+        state.health_service.clear_cache().await;
+    }
+    // Domain events handle portfolio recalculation
+    Ok(Json(result))
 }
 
 async fn unlink_transfer_activities(
@@ -452,10 +490,10 @@ async fn check_existing_duplicates(
     Ok(Json(CheckDuplicatesResponse { duplicates }))
 }
 
-async fn parse_csv_endpoint(
+async fn parse_statement_endpoint(
     axum::Extension(_state): axum::Extension<Arc<AppState>>,
     mut multipart: Multipart,
-) -> ApiResult<Json<ParsedCsvResult>> {
+) -> ApiResult<Json<ParsedStatement>> {
     let mut file_content: Option<Vec<u8>> = None;
     let mut config = ParseConfig::default();
 
@@ -494,7 +532,55 @@ async fn parse_csv_endpoint(
         crate::error::ApiError::BadRequest("Missing file in multipart request".to_string())
     })?;
 
-    let result = wealthfolio_core::activities::parse_csv(&content, &config)?;
+    // Parsing a large file would hold an async worker and stall other requests.
+    let result = tokio::task::spawn_blocking(move || {
+        wealthfolio_core::activities::parse_statement(&content, &config)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Statement parse task failed: {}", e))??;
+    Ok(Json(result))
+}
+
+/// Multipart, as `parse_statement_endpoint`: the statement in `file`, and the
+/// rest of the request as JSON in `request`.
+async fn interpret_statement_endpoint(
+    mut multipart: Multipart,
+) -> ApiResult<Json<InterpretedStatement>> {
+    let bad_request = |message: String| crate::error::ApiError::BadRequest(message);
+    let mut content: Option<Vec<u8>> = None;
+    let mut request: Option<InterpretStatementRequest> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| bad_request(format!("Failed to read multipart field: {}", e)))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| bad_request(format!("Failed to read field {}: {}", name, e)))?;
+        match name.as_str() {
+            "file" => content = Some(bytes.to_vec()),
+            "request" => {
+                request = Some(
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| bad_request(format!("Invalid request JSON: {}", e)))?,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let content =
+        content.ok_or_else(|| bad_request("Missing file in multipart request".to_string()))?;
+    let request =
+        request.ok_or_else(|| bad_request("Missing request in multipart request".to_string()))?;
+    let result = tokio::task::spawn_blocking(move || {
+        wealthfolio_core::activities::interpret_statement(&content, request)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Statement interpret task failed: {}", e))??;
     Ok(Json(result))
 }
 
@@ -536,7 +622,9 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/activities/transfer-match-candidates",
             post(find_transfer_match_candidates),
         )
+        .route("/activities/transfer-review", get(review_transfer_matches))
         .route("/activities/link", post(link_transfer_activities))
+        .route("/activities/link-pairs", post(link_transfer_pairs))
         .route("/activities/unlink", post(unlink_transfer_activities))
         .route(
             "/activities/import/check",
@@ -552,7 +640,11 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         )
         .route(
             "/activities/import/parse",
-            post(parse_csv_endpoint).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
+            post(parse_statement_endpoint).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
+        )
+        .route(
+            "/activities/import/interpret",
+            post(interpret_statement_endpoint).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
         )
         .route(
             "/activities/import/mapping",

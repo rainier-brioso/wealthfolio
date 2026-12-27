@@ -27,9 +27,9 @@ use wealthfolio_core::{
     },
     assets::{
         AlternativeAssetRepositoryTrait, AlternativeAssetService, AlternativeAssetServiceTrait,
-        AssetClassificationService, AssetLogoService, AssetLogoServiceTrait, AssetService,
-        AssetServiceTrait,
+        AssetClassificationService, AssetService, AssetServiceTrait,
     },
+    entity_images::{EntityImageService, EntityImageServiceTrait},
     events::DomainEventSink,
     fx::{FxService, FxServiceTrait},
     goals::{GoalService, GoalServiceTrait},
@@ -59,8 +59,9 @@ use wealthfolio_storage_sqlite::{
     addons::AddonStorageRepository,
     agent::{McpAuditRepository, PatRepository},
     ai_chat::AiChatRepository,
-    assets::{AlternativeAssetRepository, AssetLogoRepository, AssetRepository},
+    assets::{AlternativeAssetRepository, AssetRepository},
     db::{self, write_actor},
+    entity_images::EntityImageRepository,
     fx::FxRepository,
     goals::GoalRepository,
     health::HealthDismissalRepository,
@@ -119,7 +120,7 @@ pub struct AppState {
     pub taxonomy_service: Arc<dyn TaxonomyServiceTrait + Send + Sync>,
     pub net_worth_service: Arc<dyn NetWorthServiceTrait + Send + Sync>,
     pub alternative_asset_service: Arc<dyn AlternativeAssetServiceTrait + Send + Sync>,
-    pub asset_logo_service: Arc<dyn AssetLogoServiceTrait + Send + Sync>,
+    pub entity_image_service: Arc<dyn EntityImageServiceTrait + Send + Sync>,
     pub addon_service: Arc<dyn AddonServiceTrait + Send + Sync>,
     pub connect_sync_service: Arc<dyn BrokerSyncServiceTrait + Send + Sync>,
     pub ai_provider_service: Arc<dyn AiProviderServiceTrait + Send + Sync>,
@@ -143,12 +144,16 @@ pub struct AppState {
     pub portfolio_service: Arc<dyn PortfolioServiceTrait + Send + Sync>,
     pub spending_settings_service: Arc<wealthfolio_spending::settings::SpendingSettingsService>,
     pub cash_activity_service: Arc<wealthfolio_spending::cash_activities::CashActivityService>,
+    pub payee_service: Arc<wealthfolio_spending::payees::PayeeService>,
+    pub subscription_service: Arc<wealthfolio_spending::recurring::SubscriptionService>,
     pub categorization_rules_service:
         Arc<wealthfolio_spending::categorization_rules::CategorizationRulesService>,
     pub events_service: Arc<wealthfolio_spending::events::EventsService>,
     pub budget_service: Arc<wealthfolio_spending::budget::BudgetService>,
+    pub category_merge_service: Arc<wealthfolio_spending::category_merge::CategoryMergeService>,
     pub spending_analytics_service: Arc<wealthfolio_spending::analytics::AnalyticsService>,
     pub spending_insight_service: Arc<wealthfolio_spending::insight::InsightService>,
+    pub data_export_service: Arc<wealthfolio_core::exports::DataExportService>,
     pub allocation_target_service: Arc<
         dyn wealthfolio_core::portfolio::allocation_targets::AllocationTargetServiceTrait
             + Send
@@ -696,12 +701,8 @@ async fn initialize_profile_state(
             classification_service.clone(),
             timezone.clone(),
         )
-        .with_income_dependencies(
-            activity_repository.clone(),
-            fx_service.clone(),
-            projection_store.clone(),
-        )
-        .with_lot_repository(lots_repository.clone()),
+        .with_lot_repository(lots_repository.clone())
+        .with_projection_store(projection_store.clone()),
     );
 
     let allocation_service: Arc<dyn AllocationServiceTrait + Send + Sync> = Arc::new(
@@ -760,6 +761,7 @@ async fn initialize_profile_state(
             fact_sources.clone(),
             valuation_repository.clone(),
             lots_repository.clone(),
+            settings_service.clone(),
         ),
     );
 
@@ -856,6 +858,13 @@ async fn initialize_profile_state(
         activity_events_repo.clone(),
     ));
 
+    let payee_repository = Arc::new(
+        wealthfolio_storage_sqlite::spending::payees::PayeeRepository::new(
+            pool.clone(),
+            writer.clone(),
+        ),
+    );
+
     // Spending: cash_activity_service depends on activity_repository + spending settings
     //          + the assignments service (so search() can batch-fetch assignments and apply
     //          status/category filters server-side).
@@ -870,6 +879,7 @@ async fn initialize_profile_state(
             events_service.clone(),
             fx_service.clone(),
             taxonomy_service.clone(),
+            payee_repository.clone(),
         ),
     );
 
@@ -887,8 +897,26 @@ async fn initialize_profile_state(
             categorization_rules_repo,
             cash_activity_service.clone(),
             activity_taxonomy_assignment_service.clone(),
+            payee_repository.clone(),
         ),
     );
+    let payee_service = Arc::new(wealthfolio_spending::payees::PayeeService::new(
+        payee_repository.clone(),
+    ));
+    let subscription_service = Arc::new(wealthfolio_spending::recurring::SubscriptionService::new(
+        Arc::new(
+            wealthfolio_storage_sqlite::spending::subscriptions::SubscriptionRepository::new(
+                pool.clone(),
+                writer.clone(),
+            ),
+        ),
+        cash_activity_service.clone(),
+        fx_service.clone(),
+    ));
+
+    let category_merge_service = Arc::new(wealthfolio_spending::category_merge::CategoryMergeService::new(
+        Arc::new(wealthfolio_storage_sqlite::spending::category_merge::CategoryMergeRepository::new(pool.clone(), writer.clone())),
+    ));
 
     // Spending: budget
     let budget_repo: Arc<dyn wealthfolio_spending::budget::BudgetRepositoryTrait> = Arc::new(
@@ -898,7 +926,7 @@ async fn initialize_profile_state(
         ),
     );
     let budget_service = Arc::new(wealthfolio_spending::budget::BudgetService::new(
-        budget_repo,
+        budget_repo.clone(),
         activity_repository.clone(),
         account_repo.clone(),
         activity_assignments_repo.clone(),
@@ -928,6 +956,7 @@ async fn initialize_profile_state(
             events_service.clone(),
             fx_service.clone(),
             activity_events_repo.clone(),
+            payee_repository.clone(),
         ));
 
     // Spending: reconciled period insight (powers the Spending Insight dashboard).
@@ -943,10 +972,11 @@ async fn initialize_profile_state(
         activity_repository.clone(),
         account_repo.clone(),
         analytics_assignment_repo,
-        activity_splits_repo,
+        activity_splits_repo.clone(),
         spending_settings_service.clone(),
         taxonomy_service.clone(),
         fx_service.clone(),
+        payee_repository.clone(),
     ));
 
 
@@ -958,15 +988,16 @@ async fn initialize_profile_state(
             quote_service.clone(),
         )
         .with_timezone(timezone.clone())
-        .with_event_sink(domain_event_sink.clone()),
+        .with_event_sink(domain_event_sink.clone())
+        .with_fx_registration(fx_service.clone(), base_currency.clone()),
     );
 
-    // Custom asset logo overrides
-    let asset_logo_service: Arc<dyn AssetLogoServiceTrait + Send + Sync> =
-        Arc::new(AssetLogoService::new(
-            Arc::new(AssetLogoRepository::new(pool.clone(), writer.clone())),
-            asset_repository.clone(),
-        ));
+    // Uploaded images of assets, platforms, accounts, goals and payees
+    let entity_image_service: Arc<dyn EntityImageServiceTrait + Send + Sync> =
+        Arc::new(EntityImageService::new(Arc::new(EntityImageRepository::new(
+            pool.clone(),
+            writer.clone(),
+        ))));
 
     // Connect sync service for broker data synchronization
     let platform_repository = Arc::new(PlatformRepository::new(pool.clone(), writer.clone()));
@@ -1004,11 +1035,15 @@ async fn initialize_profile_state(
         Arc::new(HealthDismissalRepository::new(pool.clone(), writer.clone()));
     let health_service: Arc<dyn HealthServiceTrait + Send + Sync> = Arc::new(
         HealthService::new(health_dismissal_repository)
-            .with_projection_freshness(portfolio_coordinator.clone()),
+            .with_projection_freshness(portfolio_coordinator.clone())
+            .with_net_worth(net_worth_service.clone())
+            .with_fx(fx_service.clone()),
     );
 
     // AI chat repository for thread/message persistence
     let ai_chat_repository = Arc::new(AiChatRepository::new(pool.clone(), writer.clone()));
+
+    let event_bus = EventBus::new(256);
 
     // Create the AI environment and chat service using the new wealthfolio-ai crate
     let ai_environment = Arc::new(ServerAiEnvironment::new(
@@ -1041,6 +1076,15 @@ async fn initialize_profile_state(
         spending_insight_service.clone(),
         snapshot_service.clone(),
         lots_repository.clone(),
+        custom_provider_service.clone(),
+        portfolio_coordinator.clone(),
+        event_bus.clone(),
+        fx_service.clone(),
+        alternative_asset_service.clone(),
+        allocation_target_service.clone(),
+        drift_service.clone(),
+        payee_service.clone(),
+        subscription_service.clone(),
     ));
     let agent_environment: Arc<dyn wealthfolio_agent_tools::AgentEnvironment> =
         ai_environment.clone();
@@ -1061,7 +1105,6 @@ async fn initialize_profile_state(
         app_version,
     ));
 
-    let event_bus = EventBus::new(256);
     let device_sync_runtime = Arc::new(DeviceSyncRuntimeState::new());
     let broker_sync_running = Arc::new(AtomicBool::new(false));
     let token_lifecycle = Arc::new(TokenLifecycleState::new());
@@ -1128,6 +1171,45 @@ async fn initialize_profile_state(
         categorization_rules_service.clone(),
     )?);
 
+    let data_export_service = Arc::new(wealthfolio_core::exports::DataExportService::new(
+        wealthfolio_core::exports::DataExportSources {
+            accounts: account_service.clone(),
+            activities: activity_service.clone(),
+            holdings: holdings_service.clone(),
+            valuations: valuation_service.clone(),
+            snapshots: snapshot_service.clone(),
+            lots: lots_repository.clone(),
+            assets: asset_service.clone(),
+            alternative_assets: alternative_asset_service.clone(),
+            quotes: quote_service.clone(),
+            net_worth: net_worth_service.clone(),
+            portfolios: portfolio_service.clone(),
+            goals: goal_service.clone(),
+            limits: limits_service.clone(),
+            taxonomies: taxonomy_service.clone(),
+            income: income_service.clone(),
+            spending: Arc::new(
+                wealthfolio_spending::exports::SpendingDataExportSource::new(
+                    taxonomy_service.clone(),
+                    account_service.clone(),
+                    activity_assignments_repo.clone(),
+                    activity_splits_repo.clone(),
+                    activity_events_repo.clone(),
+                    events_service.clone(),
+                    budget_repo,
+                    budget_service.clone(),
+                    spending_analytics_service.clone(),
+                    categorization_rules_service.clone(),
+                    payee_repository,
+                    spending_settings_service.clone(),
+                ),
+            ),
+            base_currency: base_currency.clone(),
+            timezone: timezone.clone(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    ));
+
     let state = Arc::new(AppState {
         mcp_sessions: Arc::new(Default::default()),
         profile_lifecycle: tokio::sync::Mutex::new(()),
@@ -1163,7 +1245,7 @@ async fn initialize_profile_state(
         taxonomy_service,
         net_worth_service,
         alternative_asset_service,
-        asset_logo_service,
+        entity_image_service,
         addon_service,
         connect_sync_service,
         ai_provider_service,
@@ -1188,10 +1270,14 @@ async fn initialize_profile_state(
         spending_settings_service,
         cash_activity_service,
         categorization_rules_service,
+        payee_service,
+        subscription_service,
         events_service,
         budget_service,
+        category_merge_service,
         spending_analytics_service,
         spending_insight_service,
+        data_export_service,
         allocation_target_service,
         drift_service,
         allocation_worksheet_service,

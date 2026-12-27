@@ -10,11 +10,19 @@ import zhSettings from "@/i18n/locales/zh/settings.json";
 import { AccountForm } from "./account-form";
 
 const mutations = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn() }));
+// The institution picker loads platforms; this test is about error messages.
+vi.mock("./institution-field", () => ({
+  InstitutionField: () => null,
+  useIsCreatingInstitution: () => false,
+}));
 vi.mock("./use-account-mutations", () => ({
   useAccountMutations: () => ({
     createAccountMutation: { mutate: mutations.create },
     updateAccountMutation: { mutate: mutations.update, mutateAsync: mutations.update },
   }),
+}));
+vi.mock("@/features/spending/hooks/use-spending-settings", () => ({
+  useSpendingSettings: () => ({ isEnabled: false }),
 }));
 vi.mock("@/hooks/use-taxonomies", () => ({ useTaxonomy: () => ({ data: undefined }) }));
 
@@ -71,6 +79,7 @@ it("retranslates the account-number limit error without resetting or submitting 
         <DialogContent>
           <AccountForm
             defaultValues={{
+              id: "account-1",
               name: "My account",
               accountNumber,
               accountType: "SECURITIES",

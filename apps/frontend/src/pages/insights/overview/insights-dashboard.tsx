@@ -160,6 +160,7 @@ export function InsightsDashboard({
     movers: t("insights:highlights.movers"),
     concentration: t("insights:highlights.concentration"),
     breakdown: t("insights:customize.breakdown"),
+    holdings: t("insights:highlights.holdings"),
   };
   const visibleLayouts = useMemo(
     () =>
@@ -257,8 +258,8 @@ export function InsightsDashboard({
               render={
                 <Button
                   variant="secondary"
-                  size="icon"
-                  className="text-muted-foreground hover:text-foreground h-9 w-9 shrink-0 rounded-full"
+                  size="icon-xs"
+                  className="text-muted-foreground hover:text-foreground size-9 shrink-0 rounded-full"
                   aria-label={t("insights:customize.edit")}
                   disabled={isLoading || isError || !settings}
                   onClick={() => setDraft(readInsightsLayout(settings?.insightsOverviewLayout))}
@@ -360,7 +361,7 @@ export function InsightsDashboard({
           side={isMobile ? "bottom" : "inline-end"}
           className={
             isMobile
-              ? "max-h-[85dvh] overflow-y-auto rounded-t-3xl pb-[calc(var(--inset-bottom)+1.5rem)]"
+              ? "mx-1 overflow-y-auto rounded-t-4xl pb-6 [--overlay-max-height:85dvh]"
               : "overflow-y-auto"
           }
         >

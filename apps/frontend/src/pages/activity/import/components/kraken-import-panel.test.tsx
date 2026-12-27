@@ -1,22 +1,21 @@
-import { AccountType } from "@/lib/constants";
+﻿import { AccountType } from "@/lib/constants";
 import type { Account } from "@/lib/types";
 import { act, render, screen, waitFor } from "@/test/render";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { KrakenImportPanel } from "./kraken-import-panel";
 
-const { parseCsv, prepareKrakenImport } = vi.hoisted(() => ({
-  parseCsv: vi.fn(),
+const { parseStatement, prepareKrakenImport } = vi.hoisted(() => ({
+  parseStatement: vi.fn(),
   prepareKrakenImport: vi.fn(),
 }));
-vi.mock("@/adapters", () => ({ parseCsv }));
+vi.mock("@/adapters", () => ({ parseStatement }));
 vi.mock("../utils/import-sources/kraken", () => ({ prepareKrakenImport }));
 
 const account: Account = {
   id: "kraken",
   name: "Kraken",
   accountType: AccountType.SECURITIES,
-  balance: 0,
   currency: "EUR",
   isDefault: false,
   isActive: true,
@@ -38,7 +37,7 @@ describe("KrakenImportPanel", () => {
     async (direction) => {
       const user = userEvent.setup();
       let complete!: (value: { headers: string[]; rows: string[][] }) => void;
-      parseCsv.mockReturnValue(
+      parseStatement.mockReturnValue(
         new Promise((resolve) => {
           complete = resolve;
         }),
@@ -77,7 +76,7 @@ describe("KrakenImportPanel", () => {
   it("passes the selected account currency and does not require a wallet before reading", async () => {
     const user = userEvent.setup();
     const usdAccount = { ...account, currency: "USD" };
-    parseCsv.mockResolvedValue({ headers: [], rows: [] });
+    parseStatement.mockResolvedValue({ headers: [], rows: [] });
     render(
       <KrakenImportPanel
         accounts={[usdAccount, wallet]}
@@ -108,7 +107,7 @@ describe("KrakenImportPanel", () => {
       const user = userEvent.setup();
       let fail!: (reason: Error) => void;
       let complete!: (value: { headers: string[]; rows: string[][] }) => void;
-      parseCsv.mockReturnValue(
+      parseStatement.mockReturnValue(
         new Promise((resolve, reject) => {
           complete = resolve;
           fail = reject;

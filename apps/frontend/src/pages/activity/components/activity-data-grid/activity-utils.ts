@@ -1,3 +1,4 @@
+import { parseDateTimeInTimezone } from "@wealthfolio/ui";
 import i18n from "i18next";
 import { getActivityCurrencyPatch } from "../../activity-currency";
 import {
@@ -9,8 +10,9 @@ import {
 } from "@/lib/activity-utils";
 import { buildAssetResolutionInput, normalizeOptionalString } from "@/lib/asset-resolution-input";
 import { ActivityStatus, ActivityType, SUBTYPES_BY_ACTIVITY_TYPE } from "@/lib/constants";
+import { chargeLinesForCopy } from "@/lib/activity-charges";
 import type { Account } from "@/lib/types";
-import { normalizeDecimalString, parseLocalDateTime } from "@/lib/utils";
+import { currentMinute, normalizeDecimalString } from "@/lib/utils";
 import type {
   ActivityCreatePayload,
   ActivityUpdatePayload,
@@ -106,7 +108,10 @@ const isAlwaysCashActivity = (
  * Returns whether a review row has the authoritative cash amount required to
  * approve it. Security transfers are exempt because only their fee moves cash.
  */
-export function hasFinalCashAmountForApproval(transaction: LocalTransaction): boolean {
+export function hasFinalCashAmountForApproval(
+  transaction: Pick<LocalTransaction, "activityType"> &
+    Partial<Pick<LocalTransaction, "amount" | "assetId" | "assetSymbol" | "_amountEdited">>,
+): boolean {
   if (
     !FINAL_CASH_ACTIVITY_TYPES.has(transaction.activityType) ||
     isSecuritiesTransfer(transaction.activityType, transaction.assetSymbol, transaction.assetId)
@@ -114,7 +119,7 @@ export function hasFinalCashAmountForApproval(transaction: LocalTransaction): bo
     return true;
   }
   const amount = normalizeDecimalString(transaction.amount);
-  if (amount === undefined) {
+  if (amount === null) {
     return false;
   }
   const isTrade =
@@ -186,6 +191,8 @@ export function valuesAreEqual(field: string, prevValue: unknown, nextValue: unk
     if (prevTime === null || nextTime === null) return false;
     return prevTime === nextTime;
   }
+  // The cell shows and saves a missing description as "", which would clear it.
+  if (field === "description") return (prevValue ?? "") === (nextValue ?? "");
   return Object.is(prevValue, nextValue);
 }
 
@@ -226,13 +233,13 @@ export function createDraftTransaction(
   fallbackCurrency: string,
 ): LocalTransaction {
   const defaultAccount = accounts.find((account) => account.isActive) ?? accounts[0];
-  const now = new Date();
+  const now = new Date().toISOString();
 
   return {
     id: generateTempActivityId(),
     activityType: ActivityType.BUY,
-    // Use ISO string to match server data format for consistent sorting
-    date: now.toISOString() as unknown as Date,
+    // The date cell edits only hours and minutes, so start without seconds.
+    date: currentMinute().toISOString(),
     quantity: null,
     unitPrice: null,
     amount: null,
@@ -299,6 +306,18 @@ function applySplitDefaults(transaction: LocalTransaction): LocalTransaction {
   };
 }
 
+/** Whether a row's amount follows from its other fields rather than being typed. */
+export function hasAutomaticAmount(
+  activityType: string | undefined,
+  subtype: string | null | undefined,
+): boolean {
+  return (
+    activityType === ActivityType.BUY ||
+    activityType === ActivityType.SELL ||
+    isAssetBackedIncomeSubtype(activityType ?? "", subtype)
+  );
+}
+
 /**
  * Fills the amount cell with a preview. The multiplier here is the row's
  * creation-time seed falling back to the instrument default - an approximation
@@ -349,6 +368,7 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
     assetCurrencyLookup,
     fallbackCurrency,
     resolveTransactionCurrency,
+    timezone,
   } = params;
 
   let updated: LocalTransaction = { ...transaction };
@@ -359,9 +379,10 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
 
   if (field === "date") {
     if (typeof value === "string") {
-      updated = { ...updated, date: parseLocalDateTime(value) };
+      const date = parseDateTimeInTimezone(value, timezone);
+      if (date) updated = { ...updated, date: date.toISOString() };
     } else if (value instanceof Date) {
-      updated = { ...updated, date: value };
+      updated = { ...updated, date: value.toISOString() };
     }
   } else if (field === "quantity") {
     const newQty = normalizedDecimalOrNull(value);
@@ -407,20 +428,19 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
         pendingProviderId: undefined,
         pendingProviderSymbol: undefined,
       };
-      // A new row also drops the picked id and instrument type; a type the user
-      // set stays. A saved row keeps both: the server prices an update with the
-      // asset id it gets before it resolves the new symbol, and the type decides
-      // whether it accepts that symbol.
-      if (transaction.isNew === true) {
-        updated = { ...updated, pendingAssetId: undefined };
-        if (transaction._instrumentTypeFromPick) {
-          updated = {
-            ...updated,
-            instrumentType: undefined,
-            pendingInstrumentType: undefined,
-            _instrumentTypeFromPick: undefined,
-          };
-        }
+      // Drop the picked id, and an instrument type the user did not set: one
+      // from a pick or from the saved asset belongs to the old symbol, and a
+      // crypto or FX type lets the server create the new one without a quote
+      // currency. A saved row still sends its stored id, which the server keeps
+      // only while the symbol names that asset.
+      updated = { ...updated, pendingAssetId: undefined };
+      if (!hasUserInstrumentType(transaction)) {
+        updated = {
+          ...updated,
+          instrumentType: undefined,
+          pendingInstrumentType: undefined,
+          _instrumentTypeFromPick: undefined,
+        };
       }
     }
 
@@ -446,10 +466,7 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
     const nextSubtype = isSubtypeAllowedForActivityType(nextActivityType, updated.subtype)
       ? updated.subtype
       : undefined;
-    const nextHasAutomaticAmount =
-      nextActivityType === ActivityType.BUY ||
-      nextActivityType === ActivityType.SELL ||
-      isAssetBackedIncomeSubtype(nextActivityType, nextSubtype);
+    const nextHasAutomaticAmount = hasAutomaticAmount(nextActivityType, nextSubtype);
 
     updated = {
       ...updated,
@@ -500,6 +517,8 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
     updated = applySplitDefaults(updated);
   } else if (field === "comment") {
     updated = { ...updated, comment: typeof value === "string" ? value : "" };
+  } else if (field === "description") {
+    updated = { ...updated, description: typeof value === "string" ? value : "" };
   } else if (field === "fxRate") {
     updated = { ...updated, fxRate: normalizeDecimalString(value) };
   } else if (field === "subtype") {
@@ -538,7 +557,7 @@ export function applyTransactionUpdate(params: TransactionUpdateParams): LocalTr
   if (FINAL_AMOUNT_INPUT_FIELDS.has(field)) {
     updated = applyAutomaticFinalAmount(updated);
   }
-  return { ...updated, updatedAt: new Date() };
+  return { ...updated, updatedAt: new Date().toISOString() };
 }
 
 /**
@@ -643,20 +662,24 @@ export function buildSavePayload(
     const isNew = transaction.isNew === true;
 
     // Build metadata JSON if an explicit performance boundary is present.
-    let metadataJson: string | undefined;
+    let metadata: Record<string, unknown> | undefined;
     if (supportsBoundary && transaction.isExternal != null) {
-      // Existing updates retain metadata. New manual duplicates carry only the boundary marker.
+      // Existing updates retain metadata. New manual duplicates carry only the boundary marker
+      // and the fee and tax lines below.
       const existingMeta =
         !isNew && typeof transaction.metadata === "object" ? transaction.metadata : {};
-      const newMeta = {
+      metadata = {
         ...existingMeta,
         flow: {
           ...(existingMeta?.flow as Record<string, unknown> | undefined),
           is_external: transaction.isExternal,
         },
       };
-      metadataJson = JSON.stringify(newMeta);
     }
+    // A new duplicate keeps its source's lines while they still add up to the row's totals.
+    const chargeLines = isNew ? chargeLinesForCopy(transaction) : undefined;
+    if (chargeLines) metadata = { ...metadata, ...chargeLines };
+    const metadataJson = metadata ? JSON.stringify(metadata) : undefined;
 
     // Common payload fields (shared between create and update)
     const fxRate =
@@ -665,10 +688,7 @@ export function buildSavePayload(
       id: transaction.id,
       accountId: transaction.accountId,
       activityType: transaction.activityType,
-      activityDate:
-        transaction.date instanceof Date
-          ? transaction.date.toISOString()
-          : new Date(transaction.date).toISOString(),
+      activityDate: transaction.date,
       // Activity data
       subtype: transaction.subtype ?? undefined,
       quantity: toDecimalString(transaction.quantity),
@@ -680,6 +700,8 @@ export function buildSavePayload(
       status: transaction.status,
       fxRate,
       notes: transaction.comment?.trim() || undefined,
+      // Kept as typed. Left out when the row has none; "" clears it.
+      description: transaction.description ?? undefined,
       metadata: metadataJson,
     };
 
@@ -748,6 +770,7 @@ export function buildSavePayload(
       // own review, so it attests explicitly.
       const updatePayload: ActivityUpdatePayload = {
         ...basePayload,
+        notes: basePayload.notes ?? null,
         amount: sendsAmount ? basePayload.amount : undefined,
         subtype: transaction.subtype ?? "",
         needsReview: attestsCustomTotal
@@ -808,11 +831,8 @@ export function buildSavePayload(
             providerSymbol: transaction.pendingProviderSymbol,
           });
         } else if (transaction._originalAssetId) {
-          // Asset identity unchanged: send id-only, with quoteMode to allow mode updates.
-          updatePayload.asset = buildAssetResolutionInput({
-            id: transaction._originalAssetId,
-            quoteMode: transaction.assetQuoteMode,
-          });
+          // Asset identity unchanged: send id-only.
+          updatePayload.asset = buildAssetResolutionInput({ id: transaction._originalAssetId });
         }
       }
 
@@ -825,6 +845,11 @@ export function buildSavePayload(
     updates,
     deleteIds,
   };
+}
+
+/** Whether the row's instrument type was set in the Instrument column, not by a pick or the saved asset. */
+export function hasUserInstrumentType(transaction: LocalTransaction): boolean {
+  return !!transaction.pendingInstrumentType && !transaction._instrumentTypeFromPick;
 }
 
 /**
@@ -845,6 +870,7 @@ export const TRACKED_FIELDS: (keyof LocalTransaction)[] = [
   "fxRate",
   "accountId",
   "currency",
+  "description",
   "comment",
 ];
 

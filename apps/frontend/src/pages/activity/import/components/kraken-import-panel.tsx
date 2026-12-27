@@ -10,7 +10,7 @@ import {
 } from "@wealthfolio/ui/components/ui/select";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { parseCsv } from "@/adapters";
+import { parseStatement } from "@/adapters";
 import type { Account } from "@/lib/types";
 import type { DraftActivity } from "../context/import-context";
 import { createDefaultParseConfig } from "../utils/default-activity-template";
@@ -79,7 +79,7 @@ export function KrakenImportPanel({
     try {
       const parsed = await Promise.all(
         files.map(async (file) => {
-          const result = await parseCsv(file, {
+          const result = await parseStatement(file, {
             ...createDefaultParseConfig(sourceAccount?.currency),
             delimiter: ",",
             decimalSeparator: ".",

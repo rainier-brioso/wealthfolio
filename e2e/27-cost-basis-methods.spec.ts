@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 import { BASE_URL, completeOnboardingIfNeeded, gotoAppPath } from "./helpers";
 
 /**
@@ -71,6 +71,7 @@ test.describe("Cost basis methods in the account form", () => {
 
     const modal = page.getByTestId("account-modal").filter({ visible: true }).first();
     await expect(modal).toBeVisible();
+    await modal.getByRole("tab", { name: "Tracking", exact: true }).click();
     const section = modal.getByRole("button", { name: /Cost basis/ });
     if ((await section.getAttribute("aria-expanded")) !== "true") {
       await section.click();

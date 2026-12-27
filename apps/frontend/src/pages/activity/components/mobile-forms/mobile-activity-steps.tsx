@@ -1,7 +1,9 @@
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
+import type { ActivityDetails } from "@/lib/types";
 import { useFormContext } from "react-hook-form";
 import type { AccountSelectOption } from "../forms/fields";
 import type { NewActivityFormValues } from "../forms/schemas";
+import type { IncomeAmountTypedLast } from "../forms/use-income-amounts";
 import { MobileActivityTypeStep } from "./mobile-activity-type-step";
 import { MobileDetailsStep } from "./mobile-details-step";
 
@@ -9,6 +11,7 @@ interface MobileActivityStepsProps {
   currentStep: number;
   accounts: AccountSelectOption[];
   isEditing: boolean;
+  originalActivity?: Partial<ActivityDetails>;
   /**
    * Editing a row whose stored type has no editor here (sync writes needs-review
    * rows as UNKNOWN). Such a row has to be reclassified first, so it walks the
@@ -16,16 +19,22 @@ interface MobileActivityStepsProps {
    */
   needsTypeSelection?: boolean;
   amountWasEdited: RefObject<boolean>;
+  incomeAmountTypedLast: RefObject<IncomeAmountTypedLast>;
   onSelectConversion?: () => void;
+  /** Changes a saved row's type. */
+  typeField?: ReactNode;
 }
 
 export function MobileActivitySteps({
   currentStep,
   accounts,
   isEditing,
+  originalActivity,
   needsTypeSelection = false,
   amountWasEdited,
+  incomeAmountTypedLast,
   onSelectConversion,
+  typeField,
 }: MobileActivityStepsProps) {
   const { watch } = useFormContext<NewActivityFormValues>();
   const activityType = watch("activityType");
@@ -36,13 +45,16 @@ export function MobileActivitySteps({
         activityType={activityType}
         accounts={accounts}
         isEditing
+        typeField={typeField}
+        originalActivity={originalActivity}
         amountWasEdited={amountWasEdited}
+        incomeAmountTypedLast={incomeAmountTypedLast}
       />
     );
   }
 
   return (
-    <div className="h-full">
+    <div>
       {currentStep === 1 && (
         <MobileActivityTypeStep
           includeReclassificationTypes={needsTypeSelection}
@@ -54,7 +66,9 @@ export function MobileActivitySteps({
           activityType={activityType}
           accounts={accounts}
           isEditing={isEditing}
+          originalActivity={originalActivity}
           amountWasEdited={amountWasEdited}
+          incomeAmountTypedLast={incomeAmountTypedLast}
         />
       )}
     </div>

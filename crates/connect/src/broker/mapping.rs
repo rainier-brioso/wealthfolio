@@ -249,7 +249,10 @@ pub fn build_activity_metadata(activity: &AccountUniversalActivity) -> Option<St
         }
         if let Some(ref sym_type) = symbol.symbol_type {
             if let Some(ref code) = sym_type.code {
-                sym_meta.insert("symbol_type_code".to_string(), serde_json::json!(code));
+                sym_meta.insert(
+                    activities::BROKER_SYMBOL_TYPE_CODE_KEY.to_string(),
+                    serde_json::json!(code),
+                );
             }
         }
         if let Some(ref currency) = symbol.currency {
@@ -259,7 +262,10 @@ pub fn build_activity_metadata(activity: &AccountUniversalActivity) -> Option<St
         }
 
         if !sym_meta.is_empty() {
-            metadata.insert("symbol".to_string(), serde_json::Value::Object(sym_meta));
+            metadata.insert(
+                activities::BROKER_SYMBOL_METADATA_KEY.to_string(),
+                serde_json::Value::Object(sym_meta),
+            );
         }
     }
 
@@ -451,7 +457,21 @@ pub fn map_broker_activity(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
+    // The leg type says which side a trade was on. On an adjustment, what closed
+    // the contract matters more: the leg would hide it, and leave it open.
+    let option_close = activity.subtype.clone().filter(|subtype| {
+        activity_type == activities::ACTIVITY_TYPE_ADJUSTMENT
+            && matches!(
+                NewActivity::canonicalize_subtype(Some(subtype)).as_deref(),
+                Some(
+                    activities::ACTIVITY_SUBTYPE_OPTION_EXPIRY
+                        | activities::ACTIVITY_SUBTYPE_OPTION_EXERCISE
+                        | activities::ACTIVITY_SUBTYPE_OPTION_ASSIGNMENT
+                )
+            )
+    });
     let subtype = activity_type_position_intent
+        .or(option_close)
         .or(option_leg_type.clone())
         .or(activity.subtype.clone())
         .or(activity.raw_type.clone());
@@ -511,6 +531,13 @@ pub fn map_broker_activity(
     // Get the symbol's currency
     let symbol_currency = symbol_ref
         .and_then(|s| s.currency.as_ref())
+        .and_then(|c| c.code.clone())
+        .filter(|c| !c.trim().is_empty());
+    let underlying_currency = activity
+        .option_symbol
+        .as_ref()
+        .and_then(|o| o.underlying_symbol.as_ref())
+        .and_then(|u| u.currency.as_ref())
         .and_then(|c| c.code.clone())
         .filter(|c| !c.trim().is_empty());
 
@@ -576,7 +603,12 @@ pub fn map_broker_activity(
                 kind: kind_hint,
                 name: asset_name,
                 quote_mode: None,
-                quote_ccy: symbol_currency.clone(),
+                // Most brokers send options without a symbol. The contract
+                // trades in its underlying's currency, which sync then keeps
+                // rather than falling back to the row's or the account's.
+                quote_ccy: symbol_currency
+                    .clone()
+                    .or_else(|| underlying_currency.clone().filter(|_| is_option_activity)),
                 instrument_type: if is_option_activity {
                     Some("OPTION".to_string())
                 } else if is_crypto {
@@ -640,6 +672,8 @@ pub fn map_broker_activity(
         };
 
     Some(NewActivity {
+        payee: None,
+        description: None,
         id: Some(activity_id),
         account_id: account_id.to_string(),
         asset: asset_resolution_input,
@@ -1109,6 +1143,37 @@ mod tests {
         assert_eq!(mapped.subtype.as_deref(), Some("POSITION_OPEN"));
     }
 
+    /// A US option in a CAD account, sent with no symbol and no row currency:
+    /// the contract keeps its underlying's USD, not the account's CAD.
+    #[test]
+    fn test_map_broker_activity_gives_an_option_its_underlying_currency() {
+        let activity = AccountUniversalActivity {
+            id: Some("act-opt-cad".to_string()),
+            activity_type: Some("BUY".to_string()),
+            option_type: Some("BUY_TO_OPEN".to_string()),
+            option_symbol: Some(AccountUniversalActivityOptionSymbol {
+                ticker: Some("AAPL  261218C00240000".to_string()),
+                underlying_symbol: Some(AccountUniversalActivityUnderlyingSymbol {
+                    currency: Some(AccountUniversalActivityCurrency {
+                        code: Some("USD".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mapped = map_broker_activity(&activity, "acct-1", Some("CAD"), Some("CAD")).unwrap();
+        let symbol = mapped
+            .asset
+            .expect("option activities should produce symbol");
+
+        assert_eq!(mapped.currency, "CAD");
+        assert_eq!(symbol.quote_ccy.as_deref(), Some("USD"));
+    }
+
     /// The live Wealthsimple/SnapTrade shape for a Cboe Canada ETF: the exchange
     /// object says `NEOE` and `symbol` carries the `.NE` suffix, which now resolves
     /// to that same MIC. Both endpoints therefore agree, where before the registry
@@ -1366,6 +1431,33 @@ mod tests {
 
         assert_eq!(mapped.activity_type, activities::ACTIVITY_TYPE_SELL);
         assert_eq!(mapped.subtype.as_deref(), Some("POSITION_OPEN"));
+    }
+
+    #[test]
+    fn test_map_broker_activity_keeps_what_closed_an_option_over_its_leg_type() {
+        let mapped_subtype = |activity_type: &str, subtype: &str| {
+            map_test_activity(&AccountUniversalActivity {
+                id: Some("act-option-close".to_string()),
+                activity_type: Some(activity_type.to_string()),
+                subtype: Some(subtype.to_string()),
+                option_type: Some("SELL_TO_CLOSE".to_string()),
+                units: Some(-1.0),
+                ..Default::default()
+            })
+            .subtype
+        };
+
+        for subtype in ["OPTION_EXPIRY", "OPTION_EXERCISE", "OPTION_ASSIGNMENT"] {
+            assert_eq!(
+                mapped_subtype("ADJUSTMENT", subtype).as_deref(),
+                Some(subtype)
+            );
+        }
+        // A trade still takes its side from the leg.
+        assert_eq!(
+            mapped_subtype("SELL", "OPTION_EXERCISE").as_deref(),
+            Some("POSITION_CLOSE")
+        );
     }
 
     #[test]

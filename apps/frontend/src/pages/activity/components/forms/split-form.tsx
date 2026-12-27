@@ -6,7 +6,8 @@ import { Button } from "@wealthfolio/ui/components/ui/button";
 import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { FormProvider, useForm, type Resolver } from "react-hook-form";
+import { useForm, type Resolver } from "react-hook-form";
+import { ActivityFormProvider } from "./fields/activity-form-provider";
 import { z } from "zod";
 import type { TFunction } from "i18next";
 import { useActivityCurrency } from "../../hooks/use-activity-currency";
@@ -16,6 +17,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -57,6 +59,7 @@ export const createSplitFormSchema = (t?: TFunction) =>
         ),
       }),
     comment: z.string().optional().nullable(),
+    description: z.string().optional(),
     // Advanced options
     currency: z
       .string({ error: msg(t, "activity:form.err_currency_required", "Currency is required.") })
@@ -142,7 +145,7 @@ export function SplitForm({
   });
 
   return (
-    <FormProvider {...form}>
+    <ActivityFormProvider {...form}>
       <form onSubmit={handleSubmit} className="space-y-4">
         <FormSection title={t("activity:form.section_asset_account")}>
           <SymbolSearch
@@ -185,6 +188,7 @@ export function SplitForm({
           accountCurrency={accountCurrency}
           baseCurrency={baseCurrency}
         >
+          <DescriptionInput />
           <NotesInput
             name="comment"
             label={t("activity:form.label_notes")}
@@ -210,6 +214,6 @@ export function SplitForm({
           </Button>
         </div>
       </form>
-    </FormProvider>
+    </ActivityFormProvider>
   );
 }

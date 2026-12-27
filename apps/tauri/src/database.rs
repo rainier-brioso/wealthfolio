@@ -625,6 +625,10 @@ impl DatabaseRuntime {
 
         init.context.backup_scheduler = self.backup_scheduler.clone();
         let context = Arc::new(init.context);
+        // A fresh context's binding is unset, so this cannot fail.
+        let _ = context
+            .portfolio_job_binding
+            .set((handle.clone(), Arc::downgrade(&context)));
         if let Some(registry) = &self.profile_registry {
             context
                 .connect_service()
@@ -1234,7 +1238,7 @@ fn start_workers(
             crate::mcp::start_if_enabled(&mcp_handle, &mcp_context).await;
         }));
 
-        // Periodic market data sync plus portfolio update (6h, 2min delay).
+        // Periodic market data sync plus portfolio update (hourly, 2min delay).
         workers.push(crate::portfolio_jobs::spawn_periodic_update(
             handle.clone(),
             Arc::clone(context),

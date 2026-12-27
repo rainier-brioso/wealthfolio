@@ -813,9 +813,10 @@ interface ReferenceCaptionProps {
   value: string;
   fill: string;
   side: "left" | "right";
+  row?: number;
 }
 
-function ReferenceCaption({ viewBox, value, fill, side }: ReferenceCaptionProps) {
+function ReferenceCaption({ viewBox, value, fill, side, row = 0 }: ReferenceCaptionProps) {
   const x = typeof viewBox?.x === "number" ? viewBox.x : 0;
   const y = typeof viewBox?.y === "number" ? viewBox.y : 0;
   const gap = side === "left" ? -12 : 12;
@@ -823,7 +824,7 @@ function ReferenceCaption({ viewBox, value, fill, side }: ReferenceCaptionProps)
   return (
     <text
       x={x + gap}
-      y={y + 12}
+      y={y + 12 + row * 14}
       textAnchor={side === "left" ? "end" : "start"}
       fill={fill}
       fontSize="0.6875rem"
@@ -870,6 +871,11 @@ function MonteCarloFanChart({
       }),
     [result.ageAxis, result.percentiles],
   );
+
+  // When FI comes before the goal, the captions face each other, so the median
+  // caption drops a line. It stays right of its line, where it has room even at
+  // the start of the axis.
+  const medianFiBeforeGoal = result.medianFireAge != null && result.medianFireAge < desiredAge;
 
   return (
     <ResponsiveContainer width="100%" height={300}>
@@ -924,6 +930,7 @@ function MonteCarloFanChart({
                 value={t("goals:risk_lab.chart.median_fi_at_age", { age: result.medianFireAge })}
                 fill={CHART.success}
                 side="right"
+                row={medianFiBeforeGoal ? 1 : 0}
               />
             )}
           />
@@ -1082,7 +1089,13 @@ function MonteCarloDistributionSection({
                   percentile: 10,
                   age: plan.personal.planningHorizonAge,
                 })}
-                tone={result.finalPortfolioAtHorizon.p10 > 0 ? "default" : "bad"}
+                // A path that pays every year can end at zero, so nothing left is bad
+                // only when the lower outcome is a path that ran short.
+                tone={
+                  result.finalPortfolioAtHorizon.p10 > 0 || result.successRate >= 0.9
+                    ? "default"
+                    : "bad"
+                }
               />
               <SimulationMetric
                 label={t("goals:risk_lab.montecarlo.middle_path")}
@@ -1244,6 +1257,11 @@ function isFlatColumn(matrix: DecisionSensitivityMatrix, column: number) {
   });
 }
 
+/** Ending with nothing is fine when income pays for everything. */
+function runsShort(cell: DecisionSensitivityCell) {
+  return !cell.fundedAtGoalAge && cell.portfolioAtHorizon <= 0;
+}
+
 function sensitivityCellStyle({
   cell,
   baseline,
@@ -1262,7 +1280,7 @@ function sensitivityCellStyle({
     };
   }
 
-  if (cell.shortfallAtGoalAge > 1 || cell.portfolioAtHorizon <= 0) {
+  if (cell.shortfallAtGoalAge > 1 || runsShort(cell)) {
     return {
       backgroundColor: tint("destructive", 0.55),
       color: "var(--foreground)",
@@ -1305,7 +1323,7 @@ function decisionCellLabel(
   if (cell.shortfallAtGoalAge > 1) {
     return `-${formatting.formatCompactAmount(cell.shortfallAtGoalAge, currency)}`;
   }
-  if (cell.portfolioAtHorizon <= 0) {
+  if (runsShort(cell)) {
     return t("goals:risk_lab.results.runs_short");
   }
   return formatting.formatCompactAmount(cell.portfolioAtHorizon, currency);
@@ -1960,12 +1978,21 @@ function useRiskLabQueries({
   const retirementStartAge =
     retirementOverview?.retirementStartAge ?? plan.personal.targetRetirementAge;
   const planKey = useMemo(() => JSON.stringify(plan), [plan]);
+  // The backend taxes withdrawals by these, so a reclassified account changes every result.
+  const taxBuckets = retirementOverview?.taxBucketBalances;
   const canRunRiskLab = !isLoading && (!goalId || Boolean(retirementOverview));
   const [monteCarloSims, setMonteCarloSims] = useState(5_000);
   const autoMapsKeyRef = useRef<string | null>(null);
 
   const stressQuery = useQuery({
-    queryKey: ["retirement-risk-lab-stress", goalId, plannerMode, planKey, portfolioNow],
+    queryKey: [
+      "retirement-risk-lab-stress",
+      goalId,
+      plannerMode,
+      planKey,
+      portfolioNow,
+      taxBuckets,
+    ],
     queryFn: () => runRetirementStressTests(plan, portfolioNow, plannerMode, goalId),
     enabled: canRunRiskLab,
     staleTime: 5 * 60 * 1000,
@@ -1979,6 +2006,7 @@ function useRiskLabQueries({
       plannerMode,
       planKey,
       portfolioNow,
+      taxBuckets,
     ],
     queryFn: () =>
       runRetirementDecisionSensitivityMap(
@@ -2000,6 +2028,7 @@ function useRiskLabQueries({
       plannerMode,
       planKey,
       portfolioNow,
+      taxBuckets,
     ],
     queryFn: () =>
       runRetirementDecisionSensitivityMap(
@@ -2020,6 +2049,7 @@ function useRiskLabQueries({
       plannerMode,
       planKey,
       portfolioNow,
+      taxBuckets,
       monteCarloSims,
     ],
     queryFn: () =>
@@ -2042,6 +2072,7 @@ function useRiskLabQueries({
       planKey,
       portfolioAtRetirementStart,
       retirementStartAge,
+      taxBuckets,
     ],
     queryFn: () => runRetirementSorr(plan, portfolioAtRetirementStart, retirementStartAge, goalId),
     enabled: false,
@@ -2076,8 +2107,8 @@ function useRiskLabQueries({
   }, [canRunRiskLab, portfolioAtRetirementStart, refetchSorr]);
 
   const autoMapsKey = useMemo(
-    () => JSON.stringify([goalId, plannerMode, planKey, portfolioNow]),
-    [goalId, plannerMode, planKey, portfolioNow],
+    () => JSON.stringify([goalId, plannerMode, planKey, portfolioNow, taxBuckets]),
+    [goalId, plannerMode, planKey, portfolioNow, taxBuckets],
   );
   const mapsAlreadyStarted =
     Boolean(contributionSensitivityQuery.data) ||

@@ -1,5 +1,6 @@
 import { ACTIVITY_SUBTYPES, ActivityStatus, ActivityType } from "./constants";
 import {
+  activityValueSign,
   isCashActivity,
   isGarbageSymbol,
   isCashTransfer,
@@ -13,6 +14,7 @@ import {
   shouldResolveImportAsset,
   calculateActivityValue,
   calculateActivityCashImpact,
+  editableNote,
   canonicalizeActivitySubtype,
   formatSplitRatio,
   supportsPerformanceBoundary,
@@ -44,6 +46,26 @@ describe("Activity Utilities", () => {
       expect(isIncomeActivity(ActivityType.SELL)).toBe(false);
       expect(isIncomeActivity(ActivityType.DEPOSIT)).toBe(false);
       expect(isIncomeActivity(ActivityType.WITHDRAWAL)).toBe(false);
+    });
+  });
+
+  describe("activityValueSign", () => {
+    it.each(Object.values(ActivityType))(
+      "signs %s only when money comes or goes for good",
+      (type) => {
+        const signs: Partial<Record<string, string>> = {
+          DIVIDEND: "+",
+          INTEREST: "+",
+          FEE: "-",
+          TAX: "-",
+          WITHDRAWAL: "-",
+        };
+        expect(activityValueSign(type)).toBe(signs[type] ?? "");
+      },
+    );
+
+    it("counts a credit card's interest as a charge", () => {
+      expect(activityValueSign(ActivityType.INTEREST, "CREDIT_CARD")).toBe("-");
     });
   });
 
@@ -227,16 +249,16 @@ describe("Activity Utilities", () => {
     const createActivity = (overrides: Partial<ActivityDetails> = {}): ActivityDetails => ({
       id: "1",
       activityType: ActivityType.BUY,
-      date: new Date(),
+      date: new Date().toISOString(),
       quantity: "10",
       unitPrice: "100",
       amount: "100",
       fee: "10",
       currency: "USD",
       needsReview: false,
-      createdAt: new Date(),
+      createdAt: new Date().toISOString(),
       assetId: "AAPL",
-      updatedAt: new Date(),
+      updatedAt: new Date().toISOString(),
       accountId: "account1",
       accountName: "Test Account",
       accountCurrency: "USD",
@@ -453,5 +475,22 @@ describe("conversion rows", () => {
       true,
     );
     expect(isAssetIdentityRequired(ActivityType.ADJUSTMENT, "conversion-in")).toBe(true);
+  });
+});
+
+describe("editableNote", () => {
+  const description = "CARD TESCO 3021";
+
+  it("is empty only when it repeats the description", () => {
+    expect(editableNote(" CARD TESCO 3021 ", { description })).toBeUndefined();
+    expect(editableNote("Weekly shop", { description })).toBe("Weekly shop");
+    expect(editableNote("Weekly shop", { description: null })).toBe("Weekly shop");
+    expect(editableNote("Weekly shop", undefined)).toBe("Weekly shop");
+    expect(editableNote(null, { description })).toBeNull();
+  });
+
+  it("is kept on a row in a group, whose save can write it to the other side", () => {
+    expect(editableNote(description, { description, sourceGroupId: "pair" })).toBe(description);
+    expect(editableNote(description, { description, sourceGroupId: " " })).toBeUndefined();
   });
 });

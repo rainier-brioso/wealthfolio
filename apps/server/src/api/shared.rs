@@ -16,7 +16,8 @@ use wealthfolio_core::{
     accounts::{account_supports_portfolio_scope, AccountPurpose, AccountServiceTrait},
     health::HealthServiceTrait,
     portfolio::coordinator::{
-        run_periodic_update, AccountFailure, JobObserver, PortfolioJobRequest, RetryPolicy,
+        run_periodic_update, AccountFailure, JobObserver, PortfolioCoordinator,
+        PortfolioJobRequest, RetryPolicy,
     },
     quotes::{MarketSyncMode, SyncResult},
 };
@@ -39,12 +40,30 @@ pub fn parse_date_optional(
     date_str.map(|s| parse_date(&s, field_name)).transpose()
 }
 
+/// The purpose whose accounts a valuation read covers. Liability accounts such as
+/// credit cards are left out unless the caller asks for them.
+pub fn valuation_purpose(include_liabilities: bool) -> AccountPurpose {
+    if include_liabilities {
+        AccountPurpose::NetWorth
+    } else {
+        AccountPurpose::Holdings
+    }
+}
+
 pub fn holdings_account_ids(state: &AppState, account_ids: &[String]) -> ApiResult<Vec<String>> {
+    account_ids_for_purpose(state, account_ids, AccountPurpose::Holdings)
+}
+
+pub fn account_ids_for_purpose(
+    state: &AppState,
+    account_ids: &[String],
+    purpose: AccountPurpose,
+) -> ApiResult<Vec<String>> {
     Ok(state
         .account_service
         .get_accounts_by_ids(account_ids)?
         .into_iter()
-        .filter(|account| account_supports_portfolio_scope(account, AccountPurpose::Holdings))
+        .filter(|account| account_supports_portfolio_scope(account, purpose))
         .map(|account| account.id)
         .collect())
 }
@@ -79,8 +98,22 @@ pub struct PortfolioJobConfig {
 
 /// Enqueue a background portfolio job that will publish SSE events as it runs.
 pub fn enqueue_portfolio_job(state: Arc<AppState>, config: PortfolioJobConfig) {
+    spawn_portfolio_job(
+        state.portfolio_coordinator.clone(),
+        ServerJobObserver::new(&state),
+        config,
+    );
+}
+
+/// [`enqueue_portfolio_job`] from its parts, for callers built before
+/// `AppState` exists (the agent environment).
+pub fn spawn_portfolio_job(
+    coordinator: Arc<PortfolioCoordinator>,
+    observer: ServerJobObserver,
+    config: PortfolioJobConfig,
+) {
     tokio::spawn(async move {
-        if let Err(err) = process_portfolio_job(state, config).await {
+        if let Err(err) = run_portfolio_job(&coordinator, &observer, config).await {
             tracing::error!("Portfolio job failed: {}", err);
         }
     });
@@ -244,9 +277,16 @@ pub async fn process_portfolio_job(
     config: PortfolioJobConfig,
 ) -> ApiResult<()> {
     let observer = ServerJobObserver::new(&state);
-    let report = state
-        .portfolio_coordinator
-        .run_job_with_retry(config.into_request(), &observer, RetryPolicy::default())
+    run_portfolio_job(&state.portfolio_coordinator, &observer, config).await
+}
+
+async fn run_portfolio_job(
+    coordinator: &PortfolioCoordinator,
+    observer: &ServerJobObserver,
+    config: PortfolioJobConfig,
+) -> ApiResult<()> {
+    let report = coordinator
+        .run_job_with_retry(config.into_request(), observer, RetryPolicy::default())
         .await
         .map_err(|err| crate::error::ApiError::Anyhow(anyhow!(err.to_string())))?;
     if let Some(Err(message)) = &report.market_sync {
@@ -267,7 +307,7 @@ pub fn spawn_portfolio_update(state: Arc<AppState>) {
     });
 }
 
-/// The app's periodic market sync plus portfolio update (6h, after a 2min
+/// The app's periodic market sync plus portfolio update (hourly, after a 2min
 /// delay). The handle joins the profile's workers so the loop stops with its
 /// profile.
 pub fn spawn_periodic_update(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
@@ -276,6 +316,6 @@ pub fn spawn_periodic_update(state: Arc<AppState>) -> tokio::task::JoinHandle<()
         state.portfolio_coordinator.clone(),
         observer,
         std::time::Duration::from_secs(120),
-        std::time::Duration::from_secs(6 * 3600),
+        std::time::Duration::from_secs(3600),
     ))
 }

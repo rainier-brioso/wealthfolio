@@ -82,13 +82,26 @@ const RECLASSIFICATION_ACTIVITY_TYPES: ActivityTypeConfig<
   },
 ];
 
+/** Types a saved row can have here. A conversion is two rows, so it is not one of them. */
+export const CHANGEABLE_ACTIVITY_TYPES: ActivityTypeConfig<ActivityType>[] = [
+  ...ALL_ACTIVITY_TYPES.filter((type) => type.value !== "CONVERSION"),
+  ...RECLASSIFICATION_ACTIVITY_TYPES,
+];
+
 interface ActivityTypePickerProps {
   value?: ActivityType;
   onSelect: (type: ActivityType) => void;
   /** Optional list of allowed activity types. If not provided, all types are shown. */
   allowedTypes?: readonly string[];
+  /** Types left out even when allowed. */
+  excludedTypes?: readonly string[];
   /** Also offer ADJUSTMENT, for an unclassified row being reclassified. */
   includeReclassificationTypes?: boolean;
+  /**
+   * The pick retypes one stored row, so a conversion (always two rows) is not
+   * offered.
+   */
+  editsOneRow?: boolean;
 }
 
 type ViewMode = "carousel" | "grid";
@@ -136,7 +149,9 @@ function ActivityTypeButton({
       />
       <span
         className={cn(
-          "whitespace-nowrap text-sm font-medium transition-colors",
+          // Wraps in the grid's fixed-width columns; a carousel item is sized to
+          // its content, so the label stays on one line there.
+          "wrap-break-word text-center text-sm font-medium leading-tight transition-colors",
           isSelected ? "text-primary" : "text-foreground",
         )}
       >
@@ -302,7 +317,9 @@ export function ActivityTypePicker({
   value,
   onSelect,
   allowedTypes,
+  excludedTypes,
   includeReclassificationTypes = false,
+  editsOneRow = false,
 }: ActivityTypePickerProps) {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<ViewMode>("carousel");
@@ -311,18 +328,20 @@ export function ActivityTypePicker({
     setViewMode((prev) => (prev === "carousel" ? "grid" : "carousel"));
   }, []);
 
-  // Reclassifying edits one stored row; a conversion is two rows.
+  // Reclassifying or retyping edits one stored row; a conversion is two rows.
+  const singleRowTypes =
+    includeReclassificationTypes || editsOneRow
+      ? ALL_ACTIVITY_TYPES.filter((type) => type.value !== "CONVERSION")
+      : ALL_ACTIVITY_TYPES;
   const availableTypes: ActivityTypeConfig<ActivityType>[] = includeReclassificationTypes
-    ? [
-        ...ALL_ACTIVITY_TYPES.filter((type) => type.value !== "CONVERSION"),
-        ...RECLASSIFICATION_ACTIVITY_TYPES,
-      ]
-    : ALL_ACTIVITY_TYPES;
+    ? [...singleRowTypes, ...RECLASSIFICATION_ACTIVITY_TYPES]
+    : singleRowTypes;
 
   // Filter types if allowedTypes is provided
-  const filteredTypes = allowedTypes
-    ? availableTypes.filter((type) => allowedTypes.includes(type.value))
-    : availableTypes;
+  const filteredTypes = availableTypes.filter(
+    (type) =>
+      (!allowedTypes || allowedTypes.includes(type.value)) && !excludedTypes?.includes(type.value),
+  );
 
   return (
     <div className="space-y-1 overflow-hidden">

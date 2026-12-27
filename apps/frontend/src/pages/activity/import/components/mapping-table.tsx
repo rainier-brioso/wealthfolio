@@ -22,6 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
+import { getHeaderFields } from "../utils/draft-utils";
 import { MappingCell, MappingHeaderCell } from "./mapping-table-cells";
 
 interface MappingTableProps {
@@ -83,9 +84,10 @@ export function MappingTable({
   className,
 }: MappingTableProps) {
   const { t } = useTranslation();
-  // Check if a field is mapped (supports fallback column arrays)
+  // Check if a field is mapped (supports fallback column arrays and calculated mappings)
   const checkFieldMapped = (field: ImportFormat) =>
     importFieldMapped(field, mapping.fieldMappings, headers);
+  const headerFields = getHeaderFields(mapping.fieldMappings, visibleFields);
 
   return (
     <Card
@@ -137,6 +139,7 @@ export function MappingTable({
                       headers={headers}
                       requiredFields={requiredFields}
                       allowedActivityTypes={allowedActivityTypes}
+                      headerFields={headerFields}
                       handleColumnMapping={handleColumnMapping}
                     />
                   </TableHead>

@@ -82,21 +82,6 @@
   }
 }
 
-@utility scrollbar-thin {
-  scrollbar-width: thin;
-  &::-webkit-scrollbar {
-    height: 6px;
-    width: 6px;
-  }
-  &::-webkit-scrollbar-thumb {
-    background-color: var(--color-border);
-    border-radius: 3px;
-  }
-  &::-webkit-scrollbar-track {
-    background: transparent;
-  }
-}
-
 @theme {
   /* Extra-small breakpoint (430 px), below sm, for phone headers */
   --breakpoint-xs: 26.875rem;
@@ -467,12 +452,11 @@
   /* Field height; a container can set it for compact fields */
   --input-height: var(--control-size);
 
-  --inset-top: env(safe-area-inset-top, 0px);
-  --inset-right: env(safe-area-inset-right, 0px);
-  /* The Android app's WebView reports no bottom safe area, so the app sends the
-     navigation bar's height (use-android-system-bars.ts). Use this, not env(). */
-  --inset-bottom: max(env(safe-area-inset-bottom, 0px), var(--android-navigation-bar-inset, 0px));
-  --inset-left: env(safe-area-inset-left, 0px);
+  /* The native bridge supplies edges that older Android WebViews omit from env(). */
+  --inset-top: max(env(safe-area-inset-top, 0px), var(--android-inset-top, 0px));
+  --inset-right: max(env(safe-area-inset-right, 0px), var(--android-inset-right, 0px));
+  --inset-bottom: max(env(safe-area-inset-bottom, 0px), var(--android-inset-bottom, 0px));
+  --inset-left: max(env(safe-area-inset-left, 0px), var(--android-inset-left, 0px));
 
   --mobile-nav-ui-height: 4rem; /* nav bar height */
   --mobile-nav-gap: 0.75rem; /* space between nav and bottom */
@@ -539,17 +523,23 @@
   --heatmap-loss-high: var(--heatmap-blue-high);
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse), (width < 64rem) {
   :root {
     --control-size: max(var(--control-height), 2.75rem);
   }
 }
 
-/* The display step below md: 1.875rem, and never wider than 10.5vw (34px at 320px),
-   so a hero figure and the privacy toggle beside it stay on one line at every Text
-   size. */
+/* The display step below md: 1.875rem, and never wider than 8.25vw (26.4px at 320px),
+   so a hero figure such as CA$1,000,000.00 and the privacy toggle beside it stay on
+   one line. The large Text sizes allow 10.5vw (39.4px at 375px) so the figure still
+   grows with the setting; there a seven-figure CA$ total puts the toggle under it
+   below 375px at Large and up to 414px at Extra large (wider in Arabic). */
 @media (width < 48rem) {
   :root {
+    --text-display: min(1.875rem, 8.25vw);
+  }
+  :root[data-text-size="large"],
+  :root[data-text-size="extra-large"] {
     --text-display: min(1.875rem, 10.5vw);
   }
 }
@@ -697,6 +687,55 @@
   }
 }
 
+/* A toast that offers a next step (spending's undo and follow-up offers): the
+   message on one row and its buttons on their own row at the end, so a long
+   message or label never squeezes the other. Neutral and opaque, as the
+   buttons carry the action; only a success icon stays green. Placed after the
+   per-type colors above so it replaces them. */
+[data-sonner-toast].toast-offer {
+  --normal-bg: var(--toast-bg);
+  --normal-text: var(--toast-fg);
+  --normal-border: var(--toast-border);
+  flex-wrap: wrap;
+  row-gap: 0.625rem;
+}
+[data-sonner-toast].toast-offer [data-icon] {
+  color: var(--success);
+}
+[data-sonner-toast].toast-offer [data-content] {
+  flex-basis: calc(100% - 2rem);
+}
+/* The buttons sit in the utilities layer with the phone toaster's link-style
+   !important classes, so these more specific rules replace them. */
+@layer utilities {
+  [data-sonner-toast].toast-offer [data-button] {
+    height: 1.75rem !important;
+    padding: 0 0.75rem !important;
+    border: 1px solid transparent !important;
+    border-radius: var(--button-radius) !important;
+    font-size: 0.75rem !important;
+    font-weight: 500 !important;
+    text-decoration: none !important;
+    background: var(--primary) !important;
+    color: var(--primary-foreground) !important;
+  }
+  [data-sonner-toast].toast-offer [data-cancel] {
+    background: transparent !important;
+    border-color: var(--button-outline-border) !important;
+    color: var(--foreground) !important;
+  }
+  [data-sonner-toast].toast-offer [data-button]:hover {
+    opacity: 0.9;
+  }
+  [data-sonner-toast].toast-offer [data-cancel]:hover {
+    background: var(--button-outline-hover-bg) !important;
+    opacity: 1;
+  }
+  [data-sonner-toast].toast-offer [data-button] + [data-button] {
+    margin-inline-start: 0.5rem !important;
+  }
+}
+
 /* Keep the native camera visible while the scanner controls remain usable. */
 html:has(body.qr-scan-active),
 body.qr-scan-active {
@@ -798,8 +837,8 @@ body.qr-scan-active > .qr-overlay {
 
   /* Safe area left/right to pair with your existing top/bottom classes */
   .safe-area-inset-x {
-    padding-left: env(safe-area-inset-left, 0);
-    padding-right: env(safe-area-inset-right, 0);
+    padding-left: var(--inset-left);
+    padding-right: var(--inset-right);
   }
 
   /*
@@ -889,6 +928,56 @@ body.qr-scan-active > .qr-overlay {
     overflow-x: hidden;
   }
 
+  /* Boxes that set no overflow of their own are clipped instead. hidden also turns
+     overflow-y to auto, so a tap layer or glyph a few pixels past the box made it
+     scroll and drew a thin scrollbar where scrollbars are always shown. clip keeps
+     y visible. Engines without clip keep hidden. This weighs one class, like the
+     rule above, so it wins by coming after it and the opt-outs below still win. */
+  :where(.grid, .flex):not([class*="overflow"]) {
+    overflow-x: clip;
+  }
+
+  /* A row that asks to scroll sideways keeps that: the hidden above, being unlayered,
+     would beat its overflow-x-auto utility and stop it scrolling by touch or wheel.
+     revert-layer restores the utility's value, responsive ones included. This weighs one
+     class too, so it wins by coming after the rule above and the opt-outs below still win. */
+  :where(.grid, .flex):is([class~="overflow-x-auto"], [class~="overflow-x-scroll"]) {
+    overflow-x: revert-layer;
+  }
+
+  /* A scroll container's minimum size is 0, which these boxes relied on to shrink,
+     so set it. In the base layer, so a min-w-* or min-h-* utility still wins, and a
+     responsive one only at the widths it applies to. Boxes that name
+     their own overflow are left out: some force it visible and never had a zero
+     minimum. The opt-outs below keep their normal minimum; some weigh the same as
+     the first rule, so they must stay after it. */
+  @layer base {
+    :where(.grid, .flex):not([class*="overflow"]) {
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .aui-root,
+    .aui-root .flex,
+    .aui-root .grid,
+    .spending-activity-list .flex,
+    .spending-activity-list .grid,
+    [data-slot="form-item"],
+    [data-slot="alert-dialog-footer"],
+    .settings-list .flex,
+    .settings-list .grid,
+    .feature-status-banner .flex,
+    .feature-status-banner .grid,
+    [data-slot="grid"],
+    [data-slot="grid"] :is(.flex, .grid),
+    .theme-picker,
+    .theme-picker :is(.flex, .grid),
+    .onboarding-page {
+      min-width: auto;
+      min-height: auto;
+    }
+  }
+
   /* Centred dialogs and side sheets size themselves with max-w-* utilities.
      Those are layered, so the unlayered max-width rules above would replace
      them and stretch the surface to the full window width; revert-layer
@@ -912,6 +1001,18 @@ body.qr-scan-active > .qr-overlay {
     box-sizing: revert-layer;
   }
 
+  /* Each opt-out below also keeps its normal minimum size, in the base layer above. */
+
+  /* The data grid shows from 1024px, where this block still applies. Its header and
+     rows are as wide as their columns and the grid scrolls them sideways; capping or
+     clipping them at the window's width squeezed each row's cells differently, so
+     cells sat under the wrong headers. It keeps the layout it has from 1025px. */
+  [data-slot="grid"],
+  [data-slot="grid"] :is(.flex, .grid) {
+    max-width: revert-layer;
+    overflow-x: revert-layer;
+  }
+
   /* assistant-ui thread needs native overflow behavior for sticky footer + viewport */
   .aui-root,
   .aui-root .flex,
@@ -932,6 +1033,25 @@ body.qr-scan-active > .qr-overlay {
   /* Settings lists and the feature banner put a switch or button at the very edge of
      an unpadded row, so clipping that row would cut off the control's focus ring and
      its enlarged touch area. Their rows wrap their text instead of overflowing. */
+  /* A form field's wrapper is a .grid. Clipping it would cut the input's focus outline,
+     which sits outside the field, down to its top edge. Its single column already
+     shrinks to the field's width. */
+  [data-slot="form-item"] {
+    overflow-x: visible;
+  }
+
+  /* Below sm an alert dialog's buttons fill its footer, so clipping the footer would
+     cut their focus outline at both sides. They wrap their labels instead. */
+  [data-slot="alert-dialog-footer"] {
+    overflow-x: visible;
+  }
+
+  /* A radio button sits at the very edge of its row and draws its focus ring outside it. */
+  [data-slot="radio-group"],
+  [data-slot="radio-group"] .flex {
+    overflow-x: visible;
+  }
+
   .settings-list .flex,
   .settings-list .grid,
   .feature-status-banner .flex,
@@ -987,6 +1107,17 @@ number-flow-react.muted-fraction::part(fraction) {
   }
 }
 
+/* A text caret's blink, for an input shown empty before it has focus. */
+@keyframes caret-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+
 @keyframes subtle-pulse {
   0%,
   100% {
@@ -1005,18 +1136,34 @@ number-flow-react.muted-fraction::part(fraction) {
   animation: subtle-pulse 1.2s ease-in-out infinite;
 }
 
-/* Reduced motion: animations and transitions still run, so code waiting for
-   them (Base UI's exit animations) completes, but they take no time and
-   repeat once. Motion components follow the same setting through
-   MotionConfig in App.tsx. */
+/* Reduced motion: nothing slides, zooms or spins into place. Fades, colour
+   changes and activity indicators (spinners, skeleton pulses, progress bars)
+   still run. Popups and dialogs enter and leave through tw-animate-css, whose
+   movement comes from these variables, so they fade in place; this rule is
+   unlayered, so it wins over the zoom-in-* and slide-in-* utilities.
+   Transform transitions (chevrons that turn, switch thumbs, hover scales)
+   take their end state at once; a component that wants another transition
+   there sets it with an important motion-reduce: class, as the sheet's fade
+   does. Components that move by other transitions (sidebar width, accordion
+   and tree-view panels) handle it with motion-reduce:, Motion components
+   follow MotionConfig in App.tsx, and Recharts stops animating on its own. */
 @media (prefers-reduced-motion: reduce) {
   *,
   ::before,
   ::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    --tw-enter-translate-x: 0;
+    --tw-enter-translate-y: 0;
+    --tw-enter-scale: 1;
+    --tw-enter-rotate: 0;
+    --tw-exit-translate-x: 0;
+    --tw-exit-translate-y: 0;
+    --tw-exit-scale: 1;
+    --tw-exit-rotate: 0;
     scroll-behavior: auto !important;
+  }
+
+  .transition-transform {
+    transition-property: none;
   }
 }
 
@@ -1034,6 +1181,16 @@ html.app-lockdown [contenteditable="true"],
 html.app-lockdown .allow-select {
   -webkit-user-select: text;
   user-select: text;
+}
+
+/* Holding a chart shows its tooltip (use-chart-press-hold.ts). iOS would also select the
+   text under the finger and open its magnifier. */
+@media (pointer: coarse) {
+  .recharts-wrapper {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
 }
 
 /* Prevent zoom on double tap for interactive elements */

@@ -66,6 +66,10 @@ export const FUNCTION_DISPLAY_NAMES: Record<string, string> = {
   "assets.updateDataSource": "Change asset data provider",
   "assets.updateQuoteMode": "Switch between market and manual prices",
 
+  // AllocationTargetsAPI functions
+  "allocation-targets.getAll": "View your allocation targets",
+  "allocation-targets.getDrift": "Compare your holdings with a target",
+
   // QuotesAPI functions
   "quotes.update": "Update current prices",
   "quotes.getHistory": "View price history",
@@ -148,6 +152,10 @@ export const FUNCTION_DISPLAY_NAMES: Record<string, string> = {
 
   // Network broker
   "network.request": "Send brokered network requests",
+
+  // External links
+  "external-links.openExternal": "Open pages in your browser",
+  "external-links.startRedirectFlow": "Open a sign-in page and receive its result",
 };
 
 /**

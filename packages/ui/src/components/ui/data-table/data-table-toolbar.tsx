@@ -1,10 +1,11 @@
-import { Table } from "@tanstack/react-table";
+import type { Column, Table } from "@tanstack/react-table";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cn, isKeyboardEventComposing } from "../../../lib/utils";
 import { Button } from "../button";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "../dropdown-menu";
 import { Icons } from "../icons";
+import { ColumnsPanel } from "./columns-panel";
 import type { DataTableFacetedFilterProps } from "./data-table-faceted-filter";
 import { DataTableFacetedFilter } from "./data-table-faceted-filter";
 
@@ -19,6 +20,9 @@ interface DataTableToolbarProps<TData> {
   viewControl?: React.ReactNode;
   additionalFilters?: React.ReactNode;
   showColumnToggle?: boolean;
+  enableColumnReordering?: boolean;
+  /** A saved order exists, so it can be reset. */
+  hasCustomColumnOrder?: boolean;
   actions?: React.ReactNode;
 }
 
@@ -29,11 +33,34 @@ export function DataTableToolbar<TData>({
   viewControl,
   additionalFilters,
   showColumnToggle = false,
+  enableColumnReordering = false,
+  hasCustomColumnOrder = false,
   actions,
 }: DataTableToolbarProps<TData>) {
   const { t } = useTranslation();
   const isFiltered = table.getState().columnFilters.length > 0 || table.getState().globalFilter;
-  const hideableColumns = table.getAllColumns().filter((column) => column.getCanHide());
+  const columnIds = table.getAllLeafColumns().map((column) => column.id);
+  // The first column names the row, so it stays put.
+  const canMove = (id: string) => enableColumnReordering && id !== columnIds[0];
+  // A column that can't be hidden is still listed so it can be moved, if it is shown and
+  // labelled. That leaves out helper columns kept for searching and unlabelled ones such
+  // as row actions, which stay where they are.
+  const menuColumns = (enableColumnReordering ? table.getAllLeafColumns() : table.getAllColumns()).filter(
+    (column) =>
+      column.getCanHide() ||
+      (canMove(column.id) && column.getIsVisible() && !!(column.columnDef.meta as ColumnMeta | undefined)?.label),
+  );
+  const getLabel = (column: Column<TData, unknown>) =>
+    (column.columnDef.meta as ColumnMeta | undefined)?.label ?? column.id;
+  const columnsButton = (
+    <Button
+      variant="outline"
+      size="sm"
+      className="bg-secondary/30 hover:bg-muted/80 ms-auto gap-1.5 rounded-md border-[1.5px] border-none px-3 py-1 text-sm font-medium"
+    >
+      {t("ui:dataTable.columns", "Columns")} <Icons.ChevronDown className="ms-2 h-4 w-4" />
+    </Button>
+  );
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -73,36 +100,35 @@ export function DataTableToolbar<TData>({
       </div>
       <div className="flex items-center gap-2">
         {actions}
-        {showColumnToggle && hideableColumns.length > 0 && (
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="bg-secondary/30 hover:bg-muted/80 ms-auto gap-1.5 rounded-md border-[1.5px] border-none px-3 py-1 text-sm font-medium"
-                />
-              }
-            >
-              {t("ui:dataTable.columns", "Columns")} <Icons.ChevronDown className="ms-2 h-4 w-4" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {hideableColumns.map((column) => {
-                const meta = column.columnDef.meta as ColumnMeta | undefined;
-                return (
+        {showColumnToggle &&
+          menuColumns.length > 0 &&
+          (enableColumnReordering ? (
+            <ColumnsPanel
+              table={table}
+              trigger={columnsButton}
+              columnIds={menuColumns.map((column) => column.id)}
+              fixedColumnIds={columnIds.slice(0, 1)}
+              getLabel={getLabel}
+              hasCustomColumnOrder={hasCustomColumnOrder}
+            />
+          ) : (
+            <DropdownMenu>
+              <DropdownMenuTrigger render={columnsButton} />
+              <DropdownMenuContent align="end">
+                {menuColumns.map((column) => (
                   <DropdownMenuCheckboxItem
                     key={column.id}
                     className="capitalize"
                     checked={column.getIsVisible()}
+                    disabled={!column.getCanHide()}
                     onCheckedChange={(value) => column.toggleVisibility(!!value)}
                   >
-                    {meta?.label ?? column.id}
+                    {getLabel(column)}
                   </DropdownMenuCheckboxItem>
-                );
-              })}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ))}
       </div>
     </div>
   );

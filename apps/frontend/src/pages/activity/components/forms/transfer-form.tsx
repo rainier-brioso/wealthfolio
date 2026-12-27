@@ -28,7 +28,8 @@ import { Label } from "@wealthfolio/ui/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@wealthfolio/ui/components/ui/radio-group";
 import type { TFunction } from "i18next";
 import { useEffect, useMemo } from "react";
-import { FormProvider, useForm, type Resolver } from "react-hook-form";
+import { useForm, type Resolver } from "react-hook-form";
+import { ActivityFormProvider } from "./fields/activity-form-provider";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import {
@@ -45,6 +46,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -167,6 +169,7 @@ export const createTransferFormSchema = (t?: TFunction) =>
         .optional()
         .nullable(),
       comment: z.string().optional().nullable(),
+      description: z.string().optional(),
       // Advanced options
       currency: z
         .string({ error: msg(t, "activity:form.err_currency_required", "Currency is required.") })
@@ -719,7 +722,7 @@ export function TransferForm({
   });
 
   return (
-    <FormProvider {...form}>
+    <ActivityFormProvider {...form}>
       <form onSubmit={handleSubmit} className="space-y-4">
         <FormSection
           title={t("activity:form.section_transfer")}
@@ -989,6 +992,7 @@ export function TransferForm({
           {isInternalCashTransfer && !isSameAccountCashTransfer && (
             <InternalTransferCurrencyFields />
           )}
+          <DescriptionInput />
           <NotesInput
             name="comment"
             label={t("activity:form.label_notes")}
@@ -1014,6 +1018,6 @@ export function TransferForm({
           </Button>
         </div>
       </form>
-    </FormProvider>
+    </ActivityFormProvider>
   );
 }

@@ -101,15 +101,15 @@ const SAVED_MSFT = {
   accountName: "Brokerage",
   accountCurrency: "USD",
   activityType: "BUY",
-  date: new Date("2026-01-01T15:00:00Z"),
+  date: "2026-01-01T15:00:00Z",
   quantity: "1",
   unitPrice: "10",
   amount: "10",
   fee: "0",
   currency: "USD",
   needsReview: false,
-  createdAt: new Date(),
-  updatedAt: new Date(),
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
   assetId: "SEC:MSFT:XNAS",
   assetSymbol: "MSFT",
   exchangeMic: "XNAS",
@@ -279,7 +279,7 @@ describe("ActivityDataGrid symbol pick", () => {
         return SAVED_MSFT.id;
       },
     ],
-  ])("keeps the type a duplicate copies from a picked %s row", async (_, renderSource) => {
+  ])("drops the type a duplicate copies from a picked %s row", async (_, renderSource) => {
     const sourceId = renderSource();
     deferQuote();
     pick(sourceId, AAPL_OPTION);
@@ -288,17 +288,66 @@ describe("ActivityDataGrid symbol pick", () => {
     const duplicateId = rows()[0].id;
     expect(duplicateId).not.toBe(sourceId);
     pasteOnto(duplicateId, { assetSymbol: "AAPL260619C00160000" });
-    expect(row(duplicateId)).toMatchObject({
-      instrumentType: "OPTION",
-      pendingInstrumentType: "OPTION",
-    });
-
-    // A pick on the duplicate is its own and drops as usual.
-    deferQuote();
-    pick(duplicateId, AAPL);
-    pasteOnto(duplicateId, { assetSymbol: "MSFT" });
     expect(row(duplicateId)?.instrumentType).toBeUndefined();
+    expect(row(duplicateId)?.pendingInstrumentType).toBeUndefined();
   });
+
+  it.each([
+    ["DEPOSIT", true],
+    ["BUY", false],
+  ] as const)("sends a duplicated %s row's amount: %s", async (activityType, sent) => {
+    renderGrid([{ ...SAVED_MSFT, activityType, amount: "250" }]);
+
+    await act(() => grid.onDuplicate(row(SAVED_MSFT.id)!));
+
+    expect(rows()[0]).toMatchObject({ isNew: true, amount: "250", _amountEdited: sent });
+  });
+
+  it("keeps a trade total typed before the row is duplicated", async () => {
+    renderGrid([{ ...SAVED_MSFT, amount: "250" }]);
+    act(() => editRow(SAVED_MSFT.id, { amount: "260" }));
+
+    await act(() => grid.onDuplicate(row(SAVED_MSFT.id)!));
+
+    expect(rows()[0]).toMatchObject({ isNew: true, amount: "260", _amountEdited: true });
+  });
+
+  it("drops a saved row's stored instrument type when only the symbol is pasted", () => {
+    renderGrid([
+      { ...SAVED_MSFT, assetSymbol: "BTC", exchangeMic: undefined, instrumentType: "CRYPTO" },
+    ]);
+
+    pasteOnto(SAVED_MSFT.id, { assetSymbol: "KO" });
+
+    expect(row(SAVED_MSFT.id)).toMatchObject({ assetSymbol: "KO" });
+    expect(row(SAVED_MSFT.id)?.instrumentType).toBeUndefined();
+  });
+
+  it("keeps a saved row's stored instrument type pasted together with the symbol", () => {
+    renderGrid([
+      { ...SAVED_MSFT, assetSymbol: "BTC", exchangeMic: undefined, instrumentType: "CRYPTO" },
+    ]);
+
+    pasteOnto(SAVED_MSFT.id, { assetSymbol: "ETH", instrumentType: "CRYPTO" });
+
+    expect(row(SAVED_MSFT.id)).toMatchObject({
+      assetSymbol: "ETH",
+      instrumentType: "CRYPTO",
+      pendingInstrumentType: "CRYPTO",
+    });
+  });
+
+  it.each(["BUY", "DEPOSIT"] as const)(
+    "keeps an unchanged Auto instrument clean on a saved %s row",
+    (activityType) => {
+      renderGrid([{ ...SAVED_MSFT, activityType, instrumentType: undefined }]);
+      const previous = row(SAVED_MSFT.id);
+
+      pasteOnto(SAVED_MSFT.id, { instrumentType: undefined });
+
+      expect(row(SAVED_MSFT.id)).toBe(previous);
+    },
+  );
 });
 
 describe("ActivityDataGrid conversion duplicate", () => {

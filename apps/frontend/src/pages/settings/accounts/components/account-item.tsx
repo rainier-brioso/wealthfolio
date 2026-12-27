@@ -1,26 +1,22 @@
-import { Avatar, AvatarFallback, AvatarImage } from "@wealthfolio/ui/components/ui/avatar";
 import { Badge } from "@wealthfolio/ui/components/ui/badge";
-import { Icons, type Icon } from "@wealthfolio/ui/components/ui/icons";
+import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { Skeleton } from "@wealthfolio/ui/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@wealthfolio/ui";
 import { maskAccountNumber } from "@/lib/account-number";
-import type { Account, AccountType, Platform } from "@/lib/types";
+import type { Account, Institution } from "@/lib/types";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { SettingsListMedia, SettingsListRow } from "@/components/settings-list";
+import { LogoAvatar } from "@/components/logo-avatar";
+import { SettingsListRow } from "@/components/settings-list";
+import { INCLUDE_IN_PURPOSES, isIncludedIn, type IncludeInTab } from "@/lib/account-meta";
+import { accountSupportsPurpose } from "@/lib/constants";
+import { getAccountTypeIcon } from "@/lib/account-type-icons";
+import { useAccountImage } from "@/lib/entity-image-registry";
 import { AccountOperations } from "./account-operations";
-
-// Each account type's icon, shown when the account has no platform logo.
-const accountTypeIcon: Record<AccountType, Icon> = {
-  SECURITIES: Icons.Briefcase,
-  CASH: Icons.DollarSign,
-  CREDIT_CARD: Icons.CreditCard,
-  CRYPTOCURRENCY: Icons.Bitcoin,
-};
 
 export interface AccountItemProps {
   account: Account;
-  platform?: Platform | null;
+  platform?: Institution | null;
   onEdit: (account: Account) => void;
   onDelete: (account: Account) => void;
   onArchive: (account: Account, archive: boolean) => void;
@@ -38,30 +34,21 @@ export function AccountItem({
   const { t } = useTranslation();
   // Check if account is synced from broker (has provider_account_id set)
   const isSynced = !!account.providerAccountId;
-  const IconComponent = accountTypeIcon[account.accountType] ?? Icons.Wallet;
   const maskedNumber = maskAccountNumber(account.accountNumber);
+  const uploaded = useAccountImage(account.id, account.platformId);
+  const isLeftOut = (tab: IncludeInTab) =>
+    accountSupportsPurpose(account, INCLUDE_IN_PURPOSES[tab]) && !isIncludedIn(account.meta, tab);
 
   return (
     <SettingsListRow
       inactive={!account.isActive}
       media={
-        isSynced && platform?.logoUrl ? (
-          // The avatar falls back to the type icon when the logo fails to load.
-          <Avatar className="size-9 shrink-0 rounded-lg">
-            <AvatarImage
-              src={platform.logoUrl}
-              alt={platform.name || t("settings:accounts.platform_alt")}
-              className="bg-white object-contain p-1"
-            />
-            <AvatarFallback className="bg-muted text-muted-foreground rounded-lg">
-              <IconComponent className="size-5" />
-            </AvatarFallback>
-          </Avatar>
-        ) : (
-          <SettingsListMedia>
-            <IconComponent />
-          </SettingsListMedia>
-        )
+        <LogoAvatar
+          src={uploaded.dataUri}
+          brokerLogo={uploaded.ref ? undefined : platform?.logoUrl}
+          icon={getAccountTypeIcon(account.accountType)}
+          alt={platform?.name || t("settings:accounts.platform_alt")}
+        />
       }
       title={
         <span className="inline-flex items-center gap-1.5">
@@ -77,6 +64,16 @@ export function AccountItem({
             <Badge variant="destructive-subtle">
               <Icons.FileArchive className="me-1 h-3 w-3" />
               {t("settings:accounts.badge_archived")}
+            </Badge>
+          )}
+          {isLeftOut("investments") && (
+            <Badge variant="outline" className="text-muted-foreground">
+              {t("settings:accounts.badge_not_in_investments")}
+            </Badge>
+          )}
+          {isLeftOut("netWorth") && (
+            <Badge variant="outline" className="text-muted-foreground">
+              {t("settings:accounts.badge_not_in_net_worth")}
             </Badge>
           )}
           {!account.isActive && !account.isArchived && (

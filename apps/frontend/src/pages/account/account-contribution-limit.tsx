@@ -9,13 +9,19 @@ import { PrivacyAmount } from "@wealthfolio/ui";
 import { Trans, useTranslation } from "react-i18next";
 import { statusSurfaceVariants } from "@wealthfolio/ui/components/ui/status-surface";
 import { cn } from "@/lib/utils";
+import { useSettingsContext } from "@/lib/settings-provider";
+import { formatZonedDateKey } from "@/features/spending/lib/timezone";
+import { ContributionLimitProgressError } from "@/pages/settings/contribution-limits/components/contribution-limit-progress-error";
+import { isContributionLimitCurrent } from "@/pages/settings/contribution-limits/contribution-limit-dates";
 
 interface AccountContributionLimitProps {
   accountId: string;
 }
 
 export function AccountContributionLimit({ accountId }: AccountContributionLimitProps) {
-  const currentYear = new Date().getFullYear();
+  const { settings } = useSettingsContext();
+  const appTimezone = settings?.timezone?.trim() || "UTC";
+  const todayKey = formatZonedDateKey(new Date(), appTimezone);
 
   const { data: allLimits, isLoading: isLimitsLoading } = useQuery<ContributionLimit[], Error>({
     queryKey: [QueryKeys.CONTRIBUTION_LIMITS],
@@ -23,12 +29,19 @@ export function AccountContributionLimit({ accountId }: AccountContributionLimit
   });
 
   const limitForAccount = allLimits?.find(
-    (limit) => limit.accountIds?.includes(accountId) && limit.contributionYear === currentYear,
+    (limit) =>
+      limit.accountIds?.includes(accountId) &&
+      isContributionLimitCurrent(limit, todayKey, appTimezone),
   );
   const limitForAccountId = limitForAccount?.id;
 
   const { data: deposits, isLoading: isDepositsLoading } = useQuery<DepositsCalculation, Error>({
-    queryKey: [QueryKeys.CONTRIBUTION_LIMIT_PROGRESS, accountId, currentYear, limitForAccountId],
+    queryKey: [
+      QueryKeys.CONTRIBUTION_LIMIT_PROGRESS,
+      accountId,
+      limitForAccount?.contributionYear,
+      limitForAccountId,
+    ],
     queryFn: () => calculateDepositsForLimit(limitForAccountId!),
     enabled: !isLimitsLoading && !!limitForAccountId,
   });
@@ -45,13 +58,24 @@ export function AccountContributionLimit({ accountId }: AccountContributionLimit
     return <AccountContributionLimit.Skeleton />;
   }
 
+  if (!deposits) {
+    return (
+      <Card className="border-none shadow-sm">
+        <CardContent className="space-y-3 p-4">
+          <p className="text-sm font-semibold">{limitForAccount.groupName}</p>
+          <ContributionLimitProgressError limitAmount={limitForAccount.limitAmount} />
+        </CardContent>
+      </Card>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <AccountContributionLimitItem
         key={limitForAccount.id}
         limit={limitForAccount}
-        totalDeposits={deposits?.total ?? 0}
-        baseCurrency={deposits?.baseCurrency ?? "USD"}
+        totalDeposits={deposits.total}
+        baseCurrency={deposits.baseCurrency}
       />
     </div>
   );
