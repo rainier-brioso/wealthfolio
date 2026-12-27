@@ -1,8 +1,9 @@
+import { isValuationComplete } from "@/lib/valuation";
 import { parseLocalDate } from "@/lib/utils";
 import { formatZonedDateKey } from "@/features/spending/lib/timezone";
 import { getContributionLimit, getSnapshots, searchActivities } from "@/adapters";
 import { HistoryChart } from "@/components/history-chart";
-import type { HistoryChartMarkerTone } from "@/components/history-chart-marker";
+import { ReturnPercent } from "@/components/return-percent";
 import { activityMarkerLabel, activityMarkerTone } from "@/pages/asset/asset-history-markers";
 import type { ActivityDetails } from "@/lib/types";
 import {
@@ -11,7 +12,6 @@ import {
   CardHeader,
   CardTitle,
   GainAmount,
-  GainPercent,
   AnimatedToggleGroup,
   IntervalSelector,
   getInitialIntervalData,
@@ -25,16 +25,19 @@ import {
   TooltipProvider,
   TooltipTrigger,
   buttonVariants,
+  type HistoryChartMarkerTone,
 } from "@wealthfolio/ui";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AccountTypeIconTile } from "@/components/account-type-icon";
 import { ActionPalette, type ActionPaletteGroup } from "@/components/action-palette";
 import { PrivacyToggle } from "@/components/privacy-toggle";
 import { useAccounts } from "@/hooks/use-accounts";
 import { useRecalculatePortfolioMutation } from "@/hooks/use-calculate-portfolio";
 import { useCurrentValuation } from "@/hooks/use-current-account-valuations";
 import { useHoldings } from "@/hooks/use-holdings";
+import { useBrokerLogos } from "@/hooks/use-institutions";
 import { useIsMobileViewport } from "@/hooks/use-platform";
 import { useValuationHistory } from "@/hooks/use-valuation-history";
 import { canAddHoldings, getActivityRestrictionLevel } from "@/lib/activity-restrictions";
@@ -46,11 +49,8 @@ import {
   HoldingType,
   isLiabilityAccountType,
 } from "@/lib/constants";
-import {
-  performanceSummaryReturn,
-  performancePeriodPnl,
-  simpleReturnFromNetContribution,
-} from "@/lib/performance";
+import { isAccountPerformancePending } from "@/lib/backend-error";
+import { accountAllTimeGain, performancePeriodPnl } from "@/lib/performance";
 import { getPerformanceDateRangeForRequest } from "@/lib/performance-date-range";
 import { QueryKeys } from "@/lib/query-keys";
 import { useSettingsContext } from "@/lib/settings-provider";
@@ -62,6 +62,7 @@ import {
   TimePeriod,
   TrackedItem,
 } from "@/lib/types";
+import { getAccountTypeIcon } from "@/lib/account-type-icons";
 import { cn } from "@/lib/utils";
 import { ActivityDateSheet } from "@/pages/activity/components/activity-date-sheet";
 import { ActivityDeleteModal } from "@/pages/activity/components/activity-delete-modal";
@@ -76,10 +77,11 @@ import { isConversionActivity } from "@/pages/activity/utils/conversion-counterp
 import { useActivitySearch } from "@/pages/activity/hooks/use-activity-search";
 import { PortfolioUpdateTrigger } from "@/pages/dashboard/portfolio-update-trigger";
 import { HoldingsEditMode } from "@/pages/holdings/components/holdings-edit-mode";
+import { usePerformanceSummary } from "@/pages/performance/hooks/use-performance-summary";
 import { useCalculatePerformanceHistory } from "@/pages/performance/hooks/use-performance-data";
 import { useQuery } from "@tanstack/react-query";
 import type { SortingState } from "@tanstack/react-table";
-import { Icons, type Icon } from "@wealthfolio/ui";
+import { Icons } from "@wealthfolio/ui";
 import { Button } from "@wealthfolio/ui/components/ui/button";
 import {
   Command,
@@ -102,6 +104,8 @@ import {
 import { format } from "date-fns";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useBackNavigation } from "@/pages/layouts/mobile-stack/use-mobile-stack";
+import { AccountEditModal } from "@/pages/settings/accounts/components/account-edit-modal";
+import { isContributionLimitCurrent } from "@/pages/settings/contribution-limits/contribution-limit-dates";
 import { AccountContributionLimit } from "./account-contribution-limit";
 import { AccountHeaderDetails } from "./account-header-details";
 import AccountHoldings from "./account-holdings";
@@ -126,14 +130,6 @@ type AccountDetailTab = "holdings" | "activities" | "snapshots";
 function parseAccountDetailTab(value: string | null): AccountDetailTab {
   return value === "activities" || value === "snapshots" ? value : "holdings";
 }
-
-// Map account types to icons for visual distinction
-const accountTypeIcons: Record<AccountType, Icon> = {
-  SECURITIES: Icons.Briefcase,
-  CASH: Icons.DollarSign,
-  CREDIT_CARD: Icons.CreditCard,
-  CRYPTOCURRENCY: Icons.Bitcoin,
-};
 
 // Define the initial interval code (consistent with other pages)
 const INITIAL_INTERVAL_CODE: TimePeriod = "3M";
@@ -196,6 +192,7 @@ const AccountPage = () => {
   const [desktopSelectorOpen, setDesktopSelectorOpen] = useState(false);
   const [mobileSelectorOpen, setMobileSelectorOpen] = useState(false);
   const [actionPaletteOpen, setActionPaletteOpen] = useState(false);
+  const [isEditingAccount, setIsEditingAccount] = useState(false);
   const [isEditingHoldings, setIsEditingHoldings] = useState(false);
   const [showSnapshotMarkers, setShowSnapshotMarkers] = useState(false);
   const [editingSnapshotDate, setEditingSnapshotDate] = useState<string | null>(null);
@@ -223,6 +220,7 @@ const AccountPage = () => {
   // so the page works from every non-archived account; only the switcher hides them.
   const { accounts, isLoading: isAccountsLoading } = useAccounts({ filterActive: false });
   const account = useMemo(() => accounts.find((acc) => acc.id === id), [accounts, id]);
+  const brokerLogos = useBrokerLogos();
   const isLiabilityAccount = isLiabilityAccountType(account?.accountType);
   const isCashOnlyAccount = account?.accountType === AccountType.CASH || isLiabilityAccount;
   const supportsPerformance = accountSupportsPurpose(account, AccountPurpose.PERFORMANCE);
@@ -230,7 +228,6 @@ const AccountPage = () => {
     account,
     AccountPurpose.CONTRIBUTION_LIMITS,
   );
-  const currentContributionYear = today.getFullYear();
 
   const { data: contributionLimits, isLoading: isContributionLimitsLoading } = useQuery<
     ContributionLimit[],
@@ -241,8 +238,13 @@ const AccountPage = () => {
     enabled: supportsContributionLimits,
   });
 
+  // Match the deposit service's UTC fallback when the setting is unset.
+  const contributionTimezone = appTimezone ?? "UTC";
+  const contributionToday = formatZonedDateKey(new Date(), contributionTimezone);
   const currentContributionLimit = contributionLimits?.find(
-    (limit) => limit.accountIds?.includes(id) && limit.contributionYear === currentContributionYear,
+    (limit) =>
+      limit.accountIds?.includes(id) &&
+      isContributionLimitCurrent(limit, contributionToday, contributionTimezone),
   );
   const showContributionLimitCard =
     supportsContributionLimits && (isContributionLimitsLoading || !!currentContributionLimit);
@@ -369,6 +371,7 @@ const AccountPage = () => {
           label: acc.name,
           currency: acc.currency,
           accountType: acc.accountType,
+          platformId: acc.platformId,
           restrictionLevel: getActivityRestrictionLevel(acc),
         })),
     [accounts],
@@ -395,7 +398,7 @@ const AccountPage = () => {
   // In TRANSACTIONS mode, fetch activity dates for markers (snapshot dates include
   // carry-forward days with no activities, so we need actual activity dates instead)
   const { data: activityMarkerTypes } = useQuery<Map<string, Set<ActivityType>>, Error>({
-    queryKey: ["activities", "markerTypes", id, snapshotDateFrom, snapshotDateTo],
+    queryKey: ["activities", "markerTypes", id, snapshotDateFrom, snapshotDateTo, appTimezone],
     queryFn: async () => {
       const response = await searchActivities(
         0,
@@ -406,7 +409,9 @@ const AccountPage = () => {
       );
       const types = new Map<string, Set<ActivityType>>();
       response.data.forEach((a) => {
-        const d = (typeof a.date === "string" ? a.date : a.date.toISOString()).split("T")[0];
+        // The day the backend filtered by, in the configured time zone.
+        const d = toDateKey(a.date, appTimezone);
+        if (!d) return;
         if (!types.has(d)) types.set(d, new Set());
         types.get(d)!.add(a.activityType);
       });
@@ -484,15 +489,19 @@ const AccountPage = () => {
   const {
     data: performanceResponse,
     isLoading: isPerformanceHistoryLoading,
+    isRecalculating,
     hasErrors: hasPerformanceError,
     errorMessages: performanceErrorMessages,
   } = useCalculatePerformanceHistory({
+    reportingCurrency: "account",
     selectedItems: accountTrackedItem ? [accountTrackedItem] : [],
     dateRange: performanceDateRange,
     trackingMode: isHoldingsMode ? "HOLDINGS" : "TRANSACTIONS",
   });
 
-  const accountPerformance = performanceResponse?.[0] || null;
+  const history = performanceResponse?.[0];
+  const accountPerformance =
+    history && history.scope.currency === account?.currency ? history : null;
 
   const { valuationHistory, isLoading: isValuationHistoryLoading } = useValuationHistory(
     dateRange,
@@ -514,6 +523,7 @@ const AccountPage = () => {
 
     return {
       ...currentValuation,
+      valueStatus: currentAccountValuation.accountValueStatus ?? currentValuation.valueStatus,
       accountCurrency: currentAccountValuation.accountCurrency,
       baseCurrency: currentAccountValuation.baseCurrency,
       cashBalance: currentAccountValuation.cashBalance,
@@ -613,19 +623,31 @@ const AccountPage = () => {
     );
   }, [appTimezone, cashAuditActivities, selectedCashAuditTarget]);
 
-  const frontendGainLossAmount = performancePeriodPnl(accountPerformance);
-  const frontendSummaryReturn = performanceSummaryReturn(accountPerformance);
-  const allTimeReturnAmount = metricsValuation
-    ? metricsValuation.totalValue - metricsValuation.netContribution
-    : null;
-  const allTimeSimpleReturn = simpleReturnFromNetContribution(
-    allTimeReturnAmount,
-    metricsValuation?.netContribution,
-  );
-  const gainLossAmountToDisplay =
-    selectedIntervalCode === "ALL" && !isHoldingsMode
-      ? allTimeReturnAmount
-      : frontendGainLossAmount;
+  const isAllTime = performanceDateRange === undefined;
+  // The side panel always covers inception. ALL already has the same result.
+  const needsSummary = !isAllTime && !isHoldingsMode && supportsPerformance;
+  const { data: lifetimeSummary, error: summaryError } = usePerformanceSummary({
+    reportingCurrency: "account",
+    itemId: account?.id ?? "",
+    enabled: needsSummary,
+  });
+  const summaryPending = needsSummary && isAccountPerformancePending(summaryError);
+  const validSummary =
+    needsSummary &&
+    (!summaryError || summaryPending) &&
+    lifetimeSummary?.scope?.currency === account?.currency
+      ? lifetimeSummary
+      : null;
+  const lifetime = isAllTime ? accountPerformance : validSummary;
+  const allTimePerformance = supportsPerformance ? lifetime : undefined;
+  const showAllTime = isAllTime && !isHoldingsMode;
+  const gainLossAmountToDisplay = showAllTime
+    ? accountAllTimeGain(metricsValuation, allTimePerformance)
+    : performancePeriodPnl(accountPerformance);
+  const accountReturnResult =
+    showAllTime && metricsValuation && !isValuationComplete(metricsValuation.valueStatus)
+      ? null
+      : accountPerformance;
   const displayedValueCurrency =
     account?.currency ??
     currentAccountValuation?.accountCurrency ??
@@ -643,27 +665,20 @@ const AccountPage = () => {
   const displayedValuationNotices =
     currentAccountValuation?.warnings ?? liveCurrentValuation?.summary.warnings;
   const isCurrentValuationUnavailable =
-    !isCurrentValuationLoading && !currentAccountValuation && Boolean(currentValuationError);
-  const performanceCurrency = accountPerformance?.scope.currency ?? baseCurrency;
-  const gainLossCurrencyToDisplay =
-    selectedIntervalCode === "ALL" && !isHoldingsMode
-      ? displayedValueCurrency
-      : performanceCurrency;
-  const showGainLossCurrency =
-    gainLossCurrencyToDisplay.toUpperCase() !== displayedValueCurrency.toUpperCase();
-
+    !isCurrentValuationLoading &&
+    (!isValuationComplete(currentAccountValuation?.accountValueStatus) ||
+      (!currentAccountValuation && Boolean(currentValuationError)));
   const chartData: HistoryChartData[] = useMemo(() => {
     if (!valuationHistory) return [];
     // A day the engine could not fully convert carries a partial value; it
     // is not plotted rather than drawn as if it were complete.
-    return valuationHistory
-      .filter((valuation) => valuation.valueStatus !== "unavailable")
-      .map((valuation: AccountValuation) => ({
-        date: valuation.valuationDate,
-        totalValue: valuation.totalValue,
-        netContribution: valuation.netContribution,
-        currency: valuation.accountCurrency,
-      }));
+    return valuationHistory.map((valuation: AccountValuation) => ({
+      isUnavailable: !isValuationComplete(valuation.valueStatus),
+      date: valuation.valuationDate,
+      totalValue: valuation.totalValue,
+      netContribution: valuation.netContribution,
+      currency: valuation.accountCurrency,
+    }));
   }, [valuationHistory]);
 
   const isLoading = isAccountsLoading || isValuationHistoryLoading;
@@ -672,26 +687,6 @@ const AccountPage = () => {
   const handleIntervalSelect = (code: TimePeriod) => {
     setSelectedIntervalCode(code);
   };
-
-  const percentageToDisplay = useMemo(() => {
-    // Holdings mode has no transaction cash-flow history, so show value return.
-    if (isHoldingsMode) {
-      return frontendSummaryReturn;
-    }
-    if (selectedIntervalCode === "ALL") {
-      return allTimeSimpleReturn;
-    }
-    if (accountPerformance) {
-      return performanceSummaryReturn(accountPerformance);
-    }
-    return null;
-  }, [
-    accountPerformance,
-    selectedIntervalCode,
-    frontendSummaryReturn,
-    allTimeSimpleReturn,
-    isHoldingsMode,
-  ]);
 
   const handleAccountSwitch = (selectedAccount: Account) => {
     navigate(`/accounts/${selectedAccount.id}`);
@@ -712,6 +707,7 @@ const AccountPage = () => {
         handleDelete={handleActivityDelete}
         onDuplicate={handleActivityDuplicate}
         onAdd={() => navigate(`/activities/manage?account=${id}`)}
+        onImport={() => navigate(`/import?account=${id}`)}
         onLoadMore={accountActivitiesSearch.fetchNextPage}
         hasNextPage={accountActivitiesSearch.hasNextPage}
         isFetching={accountActivitiesSearch.isFetching}
@@ -735,6 +731,7 @@ const AccountPage = () => {
         handleEdit={handleActivityEdit}
         handleDelete={handleActivityDelete}
         onAdd={() => navigate(`/activities/manage?account=${id}`)}
+        onImport={() => navigate(`/import?account=${id}`)}
         onLoadMore={accountActivitiesSearch.fetchNextPage}
         hasNextPage={accountActivitiesSearch.hasNextPage}
         isFetching={accountActivitiesSearch.isFetching}
@@ -807,6 +804,26 @@ const AccountPage = () => {
     </div>
   );
 
+  const manageActions: ActionPaletteGroup = {
+    title: t("account:action_group_manage"),
+    items: [
+      ...(account
+        ? [
+            {
+              icon: Icons.Pencil,
+              label: t("account:edit_account"),
+              onClick: () => setIsEditingAccount(true),
+            },
+          ]
+        : []),
+      {
+        icon: Icons.Clock,
+        label: t("account:action_recalculate_history"),
+        onClick: () => recalculatePortfolioMutation.mutate(),
+      },
+    ],
+  };
+
   return (
     <Page>
       <PageHeader
@@ -836,16 +853,7 @@ const AccountPage = () => {
                         },
                       ],
                     },
-                    {
-                      title: t("account:action_group_manage"),
-                      items: [
-                        {
-                          icon: Icons.Clock,
-                          label: t("account:action_recalculate_history"),
-                          onClick: () => recalculatePortfolioMutation.mutate(),
-                        },
-                      ],
-                    },
+                    manageActions,
                   ] satisfies ActionPaletteGroup[])
                 : ([
                     {
@@ -878,31 +886,21 @@ const AccountPage = () => {
                         },
                       ],
                     },
-                    {
-                      title: t("account:action_group_manage"),
-                      items: [
-                        {
-                          icon: Icons.Clock,
-                          label: t("account:action_recalculate_history"),
-                          onClick: () => recalculatePortfolioMutation.mutate(),
-                        },
-                      ],
-                    },
+                    manageActions,
                   ] satisfies ActionPaletteGroup[])
             }
           />
         }
       >
         <div className="flex items-center gap-2" data-tauri-drag-region="true">
-          {/* Tracking mode avatar */}
           {account && (
-            <div className="bg-primary/10 dark:bg-primary/20 flex size-9 shrink-0 items-center justify-center rounded-full">
-              {account.trackingMode === "HOLDINGS" ? (
-                <Icons.Holdings className="text-primary h-5 w-5" />
-              ) : (
-                <Icons.Activity className="text-primary h-5 w-5" />
-              )}
-            </div>
+            <AccountTypeIconTile
+              accountType={account.accountType}
+              accountId={account.id}
+              platformId={account.platformId}
+              brokerLogo={brokerLogos.get(account.platformId ?? "")}
+              className="size-9 rounded-lg [&_svg]:size-5"
+            />
           )}
           <div className="flex min-w-0 flex-col justify-center">
             <div className="flex min-w-0 items-center">
@@ -943,8 +941,7 @@ const AccountPage = () => {
                         {accountsByType.map(([type, typeAccounts]) => (
                           <CommandGroup key={type} heading={type}>
                             {typeAccounts.map((acc) => {
-                              const IconComponent =
-                                accountTypeIcons[acc.accountType] ?? Icons.CreditCard;
+                              const IconComponent = getAccountTypeIcon(acc.accountType);
                               return (
                                 <CommandItem
                                   key={acc.id}
@@ -1006,8 +1003,7 @@ const AccountPage = () => {
                             </h3>
                             <div className="space-y-2">
                               {typeAccounts.map((acc) => {
-                                const IconComponent =
-                                  accountTypeIcons[acc.accountType] ?? Icons.CreditCard;
+                                const IconComponent = getAccountTypeIcon(acc.accountType);
                                 return (
                                   <button
                                     key={acc.id}
@@ -1056,12 +1052,14 @@ const AccountPage = () => {
               <Card className="col-span-1 overflow-hidden lg:col-span-2">
                 <CardHeader className="flex flex-row items-center justify-between space-y-0">
                   <CardTitle className="text-md">
-                    <PortfolioUpdateTrigger
-                      lastCalculatedAt={displayedSourceDataAsOf}
-                      notices={displayedValuationNotices}
-                    >
-                      <div className="flex items-start gap-2">
-                        <div>
+                    <div className="flex items-start gap-2">
+                      <div>
+                        {/* Only the value opens the update card on hover: the
+                            return below opens its own popover, as on the Dashboard. */}
+                        <PortfolioUpdateTrigger
+                          lastCalculatedAt={displayedSourceDataAsOf}
+                          notices={displayedValuationNotices}
+                        >
                           <p className="pt-3 text-xl font-bold">
                             {isCurrentValuationLoading ? (
                               <Skeleton className="h-8 w-36" />
@@ -1076,36 +1074,37 @@ const AccountPage = () => {
                               />
                             )}
                           </p>
-                          {!hasPerformanceError && (
-                            <div className="flex items-center gap-2 text-sm">
-                              {gainLossAmountToDisplay == null ? (
-                                <span className="text-muted-foreground text-sm font-light">
-                                  {t("account:not_available")}
-                                </span>
-                              ) : (
-                                <GainAmount
-                                  className="text-sm font-light"
-                                  value={gainLossAmountToDisplay}
-                                  currency={gainLossCurrencyToDisplay}
-                                  displayCurrency={showGainLossCurrency}
-                                />
-                              )}
-                              {percentageToDisplay == null ? (
-                                <span className="text-muted-foreground bg-foreground/10 rounded-md px-2 py-px text-xs font-light">
-                                  {t("account:not_available")}
-                                </span>
-                              ) : (
-                                <GainPercent
-                                  value={percentageToDisplay}
-                                  variant="badge"
-                                  className="text-xs"
-                                />
-                              )}
-                            </div>
-                          )}
-                        </div>
+                        </PortfolioUpdateTrigger>
+                        {!hasPerformanceError && (
+                          // One line tall in every state: the animated gain is taller than
+                          // a line of text, so loading it in place of N/A, or hiding
+                          // balances, would move the page below.
+                          <div
+                            data-testid="account-gain-row"
+                            className="flex h-5 items-center gap-2 text-sm"
+                          >
+                            {gainLossAmountToDisplay == null ? (
+                              <span className="text-muted-foreground text-sm font-light">
+                                {t("account:not_available")}
+                              </span>
+                            ) : (
+                              <GainAmount
+                                className="text-sm font-light"
+                                value={gainLossAmountToDisplay}
+                                currency={displayedValueCurrency}
+                                displayCurrency={false}
+                              />
+                            )}
+                            <ReturnPercent
+                              result={accountReturnResult}
+                              variant="badge"
+                              className="text-xs"
+                              unavailableClassName="bg-foreground/10 rounded-md px-2 py-px text-xs font-light"
+                            />
+                          </div>
+                        )}
                       </div>
-                    </PortfolioUpdateTrigger>
+                    </div>
                   </CardTitle>
                   <div className="-mt-3 flex items-center gap-1 self-start">
                     <PrivacyToggle />
@@ -1181,15 +1180,19 @@ const AccountPage = () => {
                 <AccountMetrics
                   valuation={metricsValuation}
                   performance={accountPerformance}
+                  allTimePerformance={allTimePerformance}
                   cashCurrencySplit={liveCurrentValuation?.summary.cashCurrencySplit}
                   className="min-h-0 grow"
                   compact={showContributionLimitCard}
                   isLoading={isLoading}
                   isPerformanceLoading={isPerformanceHistoryLoading}
+                  isRecalculating={isRecalculating || summaryPending}
                   performanceError={hasPerformanceError ? performanceErrorMessages[0] : undefined}
                   hideBalanceEdit={isHoldingsMode || isLiabilityAccount}
                   balanceEditDisabled={isCurrentValuationLoading || Boolean(currentValuationError)}
                   isHoldingsMode={isHoldingsMode}
+                  isAllTime={isAllTime}
+                  accountName={account?.name}
                   balanceLabel={
                     isLiabilityAccount ? t("account:balance_label") : t("account:cash_balance")
                   }
@@ -1233,7 +1236,13 @@ const AccountPage = () => {
       {/* Holdings Edit Mode Sheet for manual HOLDINGS-mode accounts */}
       {account && canEditHoldingsDirectly && (
         <Sheet open={isEditingHoldings} onOpenChange={setIsEditingHoldings}>
-          <SheetContent side="inline-end" className="flex h-full w-full flex-col p-0 sm:max-w-2xl">
+          <SheetContent
+            side={isMobile ? "bottom" : "inline-end"}
+            className={cn(
+              "flex h-full flex-col p-0",
+              isMobile ? "mx-1 rounded-t-4xl [--overlay-max-height:90dvh]" : "w-full sm:max-w-2xl",
+            )}
+          >
             <SheetHeader className="border-b px-6 py-4">
               <SheetTitle>{t("account:update_holdings_title")}</SheetTitle>
               <SheetDescription>
@@ -1300,6 +1309,16 @@ const AccountPage = () => {
         }
         cashAuditTarget={selectedCashAuditTarget ?? undefined}
         isCreditCardAccount={isLiabilityAccount}
+      />
+
+      <AccountEditModal
+        account={account}
+        open={isEditingAccount}
+        onClose={() => setIsEditingAccount(false)}
+        onSaved={(saved) => {
+          // This page can't show an archived account.
+          if (saved.isArchived) goBack();
+        }}
       />
 
       {/* Bulk Holdings Modal for Transfer Holdings */}

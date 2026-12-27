@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { sourceReconciliationSchema } from "@/lib/source-reconciliation";
 import { draftToActivityImport } from "../draft-utils";

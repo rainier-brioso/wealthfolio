@@ -16,6 +16,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -76,6 +77,7 @@ export const createConversionFormSchema = (t?: TFunction) =>
       toAssetMetadata: assetMetadataSchema,
       toQuoteMode: z.enum([QuoteMode.MARKET, QuoteMode.MANUAL]).optional(),
       comment: z.string().optional().nullable(),
+      description: z.string().optional(),
     })
     .refine(
       (data) => {
@@ -150,7 +152,11 @@ export function ConversionForm({
 
   // Today's holdings: a warning only, since the conversion may be dated in
   // the past. The engine decides when it folds, from the history.
-  const { holdings, isLoading: isHoldingsLoading } = useHoldings({ type: "account", accountId });
+  const {
+    holdings,
+    isLoading: isHoldingsLoading,
+    isComplete: holdingsComplete,
+  } = useHoldings({ type: "account", accountId });
   const heldQuantity = useMemo(() => {
     // An existing asset is found by id: one symbol can name two listings.
     const holding = fromExistingAssetId
@@ -179,7 +185,11 @@ export function ConversionForm({
   ]);
   const quantity = Number(fromQuantity);
   const convertsMoreThanHeld =
-    !isHoldingsLoading && !!fromAssetId && quantity > 0 && quantity > heldQuantity;
+    holdingsComplete &&
+    !isHoldingsLoading &&
+    !!fromAssetId &&
+    quantity > 0 &&
+    quantity > heldQuantity;
 
   const handleSubmit = createValidatedSubmit(form, async (data) => {
     await onSubmit(data);
@@ -236,6 +246,8 @@ export function ConversionForm({
           />
           <QuantityInput name="toQuantity" label={t("activity:form.label_quantity")} />
         </FormSection>
+
+        <DescriptionInput />
 
         <NotesInput
           name="comment"

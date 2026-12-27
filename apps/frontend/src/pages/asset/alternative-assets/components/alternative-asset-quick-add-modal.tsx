@@ -6,6 +6,7 @@ import {
 } from "./loan-error-text";
 import { useLoanSchedulePreview } from "../hooks/use-loan-calculation";
 import { useEffectOnChange } from "@/hooks/use-effect-on-change";
+import { useIsMobileViewport } from "@/hooks/use-platform";
 import { parseLocalDate } from "@/lib/utils";
 import { LoanInterestMethodSelect } from "./loan-interest-method-select";
 import { useState, useMemo, useCallback, useEffect, useId } from "react";
@@ -469,12 +470,26 @@ export function AlternativeAssetQuickAddModal({
   };
 
   const isSubmitting = createMutation.isPending;
+  const isMobile = useIsMobileViewport();
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next, details) => {
+        // Escape (Android's Back) on a phone's details step goes back to the kind
+        // step, as the footer's Back does, instead of closing the dialog.
+        const canStepBack = isMobile && step === 2 && allowKindChange && !isSubmitting;
+        if (!next && details.reason === "escape-key" && canStepBack) {
+          details.cancel();
+          setStep(1);
+          return;
+        }
+        onOpenChange(next);
+      }}
+    >
       <DialogContent
-        className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-140"
-        mobileClassName="flex h-[90vh] flex-col"
+        className="flex flex-col gap-0 overflow-hidden p-0 [--overlay-max-height:90dvh] sm:max-w-140"
+        mobileClassName="flex flex-col"
       >
         {/* Header with progress indicator */}
         <DialogHeader className="shrink-0 border-b px-6 py-4">
@@ -511,7 +526,7 @@ export function AlternativeAssetQuickAddModal({
         </DialogHeader>
 
         {/* Content area with animations */}
-        <div className="relative min-h-0 flex-1 overflow-y-auto">
+        <div className="relative min-h-0 flex-auto overflow-y-auto">
           <AnimatePresence mode="wait">
             {step === 1 ? (
               <motion.div
@@ -1012,7 +1027,7 @@ export function AlternativeAssetQuickAddModal({
         </div>
 
         {/* Footer with navigation */}
-        <div className="mt-auto shrink-0 border-t px-6 py-4">
+        <div className="shrink-0 border-t px-6 py-4">
           <div className="flex w-full gap-3">
             {step === 2 && allowKindChange && (
               <Button

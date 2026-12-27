@@ -3,7 +3,11 @@ import { useTranslation } from "react-i18next";
 import { useIsMobile } from "../../hooks/use-mobile";
 import { usePersistentState } from "../../hooks/use-persistent-state";
 import { cn } from "../../lib/utils";
-import { startOfYear, subDays, subMonths, subWeeks, subYears } from "date-fns";
+import { startOfYear } from "date-fns/startOfYear";
+import { subDays } from "date-fns/subDays";
+import { subMonths } from "date-fns/subMonths";
+import { subWeeks } from "date-fns/subWeeks";
+import { subYears } from "date-fns/subYears";
 import React, { useCallback, useState } from "react";
 
 export type TimePeriod = "1D" | "1W" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "5Y" | "ALL";
@@ -148,11 +152,12 @@ const IntervalSelector: React.FC<IntervalSelectorProps> = ({
     <div className={cn("pointer-events-none relative w-full min-w-0", className)} data-no-swipe-drag>
       <div
         className={cn(
-          "pointer-events-none relative z-30 flex w-full justify-center overflow-x-auto overflow-y-hidden",
+          // Centred by the child's auto margins, not justify-center: those fall back to the
+          // start when the intervals overflow, so the first stays reachable by scrolling.
+          "pointer-events-none relative z-30 flex w-full overflow-x-auto overflow-y-hidden",
           "touch-pan-x snap-x snap-mandatory overscroll-x-contain scroll-smooth",
           "px-2 md:px-0",
-          "[&::-webkit-scrollbar]:hidden",
-          "[scrollbar-width:none]",
+          "scrollbar-hide",
           "[-webkit-overflow-scrolling:touch]",
         )}
       >
@@ -162,7 +167,7 @@ const IntervalSelector: React.FC<IntervalSelectorProps> = ({
           onValueChange={handleValueChange}
           size={isMobile ? "compact" : "sm"}
           variant="default"
-          className="pointer-events-auto bg-transparent"
+          className="pointer-events-auto mx-auto bg-transparent"
         />
       </div>
     </div>

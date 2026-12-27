@@ -7,6 +7,8 @@ import {
   ActivityType,
   activityTypeSchema,
   quoteModeSchema,
+  MIN_CONTRIBUTION_YEAR,
+  MAX_CONTRIBUTION_YEAR,
 } from "./constants";
 import { tryParseDate } from "./utils";
 import {
@@ -100,7 +102,11 @@ export const newAccountSchema = z
       .max(50, {
         message: "common:validation.accountNameMax",
       }),
-    group: z.string().optional(),
+    group: z
+      .string()
+      .nullable()
+      .transform((value) => (value === "" ? null : value))
+      .optional(),
     // Blank clears the stored number; left out, the stored number stays.
     accountNumber: z
       .string()
@@ -112,6 +118,8 @@ export const newAccountSchema = z
     isDefault: z.boolean().optional(),
     isActive: z.boolean().optional(),
     isArchived: z.boolean().optional().default(false),
+    // The linked institution; null clears it. A synced account's is never sent.
+    platformId: z.string().nullable().optional(),
     accountType: accountTypeSchema,
     currency: z.string({
       error: requiredError("common:validation.accountCurrency"),
@@ -172,6 +180,13 @@ const decimalLikeSchema = z.union([
   }),
 ]);
 
+/** One labelled part of an activity's fee or tax, in the activity's currency. */
+export const activityChargeSchema = z.object({
+  category: z.enum(["fee", "tax"]),
+  label: z.string(),
+  amount: decimalLikeSchema,
+});
+
 export const importActivitySchema = z
   .object({
     id: z.guid().optional(),
@@ -192,7 +207,9 @@ export const importActivitySchema = z
       .refine(
         (val) => {
           if (!val || val.trim() === "") return true;
-          return /^(?=.{1,100}$)(CASH:[A-Z]{3}|[A-Z0-9_]+([.-][A-Z0-9_]+){0,2})$/.test(val.trim());
+          return /^(?=.{1,100}$)(CASH:[A-Z]{3}|[A-Z0-9_]+([.-][A-Z0-9_]+){0,2}(=[A-Z])?)$/.test(
+            val.trim(),
+          );
         },
         { message: "Invalid symbol format" },
       ),
@@ -225,14 +242,27 @@ export const importActivitySchema = z
     isValid: z.boolean().default(false),
     lineNumber: z.number().optional(),
     isDraft: z.boolean(),
+    /** The user's note, stored as the activity's notes. */
     comment: z.string().optional(),
     sourceReconciliation: sourceReconciliationSchema.optional(),
+    /** The source's statement text, stored as the activity's description. */
+    description: z.string().optional(),
+    /** The other party's name as the source gives it. */
+    payee: z.string().optional(),
     fxRate: decimalLikeSchema.nullable().optional(),
     subtype: z.string().optional(),
     forceImport: z.boolean().default(false),
     /** Whether a transfer or credit crosses the tracked-account boundary.
      * Persisted as `metadata.flow.is_external` on the activity. */
     isExternal: z.boolean().optional(),
+    /** Labelled lines that add up to `fee` and `tax` (commission, stamp
+     * duty, ...). Stored in the activity's `metadata.charges`. */
+    charges: z.array(activityChargeSchema).optional(),
+    /** The source's own ID for the row. A row with one is a duplicate of an
+     * activity imported with the same ID into the same account. */
+    sourceRecordId: z.string().optional(),
+    /** Details the source keeps with the row, stored in the activity's metadata. */
+    metadata: z.record(z.string(), z.unknown()).optional(),
   })
   .refine(
     (data) => {
@@ -402,7 +432,8 @@ export const createContributionLimitSchema = (t?: TFunction) => {
     contributionYear: z
       .number({ error: invalidYear })
       .int({ message: invalidYear })
-      .min(1900, { message: invalidYear }),
+      .min(MIN_CONTRIBUTION_YEAR, { message: invalidYear })
+      .max(MAX_CONTRIBUTION_YEAR, { message: invalidYear }),
     limitAmount: z.coerce
       .number({
         error: invalidTypeError(
@@ -421,6 +452,7 @@ export const createContributionLimitSchema = (t?: TFunction) => {
     accountIds: z.string().nullable().optional(),
     startDate: z.union([z.date(), isoDateTimeSchema, z.null()]).optional(),
     endDate: z.union([z.date(), isoDateTimeSchema, z.null()]).optional(),
+    isRecurring: z.boolean().optional(),
   });
 };
 

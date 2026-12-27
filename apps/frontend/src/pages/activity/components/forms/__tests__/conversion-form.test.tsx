@@ -15,6 +15,7 @@ vi.mock("@/hooks/use-holdings", () => ({
       { id: "h-1", instrument: { id: "asset-a", symbol: "FUNDA" }, quantity: holdings.quantity },
     ],
     isLoading: false,
+    isComplete: true,
   }),
 }));
 
@@ -25,6 +26,7 @@ vi.mock("../fields", () => ({
   ),
   DatePicker: ({ name }: { name: string }) => <div data-testid={`date-picker-${name}`} />,
   QuantityInput: ({ name }: { name: string }) => <input data-testid={`input-${name}`} />,
+  DescriptionInput: () => null,
   NotesInput: ({ name }: { name: string }) => <textarea data-testid={`textarea-${name}`} />,
   FormSection: ({ title, children }: { title?: string; children?: React.ReactNode }) => (
     <section aria-label={title}>{children}</section>

@@ -109,21 +109,36 @@
     "search": "検索 ...",
     "reset": "リセット",
     "columns": "列",
+    "moveColumnUp": "{{column}}を上へ移動",
+    "moveColumnDown": "{{column}}を下へ移動",
+    "resetColumnOrder": "列の順序をリセット",
     "sortAsc": "昇順",
     "sortDesc": "降順",
     "hide": "非表示"
   },
   "datePicker": {
+    "invalidDate": "有効な日付を入力してください。",
     "dateLabel": "日付",
     "pick": "日付を選択",
+    "time": "時刻",
+    "done": "完了",
     "previousMonth": "前の月",
     "nextMonth": "次の月",
     "chooseMonth": "月を選択",
     "chooseYear": "年を選択",
+    "chooseDecade": "10年単位を選択",
     "previousYear": "前年",
-    "nextYear": "翌年"
+    "nextYear": "翌年",
+    "previousDecade": "前の10年",
+    "nextDecade": "次の10年",
+    "previousCentury": "前の世紀",
+    "nextCentury": "次の世紀",
+    "dayPlaceholder": "日",
+    "monthPlaceholder": "月",
+    "yearPlaceholder": "年"
   },
   "dateRange": {
+    "reversed": "開始日が終了日より後になっています。",
     "pick": "期間を選択",
     "notSet": "未設定",
     "chooseCustom": "カスタム期間を選択",
@@ -206,6 +221,7 @@
     "typeToSearch": "入力して検索"
   },
   "sheet": {
+    "back": "戻る",
     "close": "閉じる"
   },
   "page": {

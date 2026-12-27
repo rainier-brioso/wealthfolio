@@ -540,6 +540,8 @@ fn preset_rule_inputs() -> Vec<NewCategorizationRule> {
         priority: 0,
         is_global: true,
         account_id: None,
+        payee_id: None,
+        match_payee_id: None,
         preset_id: Some("ca".to_string()),
         preset_rule_key: Some(key.to_string()),
         preset_version: Some("1".to_string()),
@@ -552,6 +554,7 @@ fn manual_snapshot(account_id: &str, date: NaiveDate, cash: i64) -> AccountState
     let cash = Decimal::from(cash);
     AccountStateSnapshot {
         id: AccountStateSnapshot::stable_id(account_id, date),
+        base_currency: None,
         account_id: account_id.to_string(),
         snapshot_date: date,
         currency: "USD".to_string(),

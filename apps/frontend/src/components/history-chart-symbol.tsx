@@ -1,6 +1,14 @@
 import { TimePeriod } from "@/lib/types";
 import { formatDate } from "@/lib/utils";
-import { useAmountFormatting, useDateFormatting, useNumberFormatting } from "@wealthfolio/ui";
+import {
+  useAmountFormatting,
+  useDateFormatting,
+  useNumberFormatting,
+  HistoryChartMarkerShape,
+  type HistoryChartMarkerTone,
+  type HistoryChartMarkerVariant,
+  type RechartsMarkerShapeProps,
+} from "@wealthfolio/ui";
 import type { TFunction } from "i18next";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,12 +23,6 @@ import {
   YAxis,
 } from "recharts";
 import type { MouseHandlerDataParam } from "recharts/types/synchronisation/types";
-import {
-  HistoryChartMarkerShape,
-  type HistoryChartMarkerTone,
-  type HistoryChartMarkerVariant,
-  type RechartsMarkerShapeProps,
-} from "./history-chart-marker";
 
 type SymbolActivityMarkerVariant = Exclude<HistoryChartMarkerVariant, "snapshot">;
 
@@ -96,7 +98,7 @@ export default function HistoryChart({
   };
 
   return (
-    <div className="relative flex h-full flex-col" data-no-swipe-drag>
+    <div className="relative flex h-full flex-col">
       <div className="grow">
         <ResponsiveContainer width="100%" height="100%" minHeight={height}>
           <AreaChart
@@ -137,7 +139,6 @@ export default function HistoryChart({
             ) : null}
             <XAxis hide dataKey="timestamp" type="category" />
             <Area
-              isAnimationActive={true}
               animationDuration={300}
               animationEasing="ease-out"
               connectNulls={true}

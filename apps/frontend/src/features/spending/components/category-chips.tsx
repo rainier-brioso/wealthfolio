@@ -23,7 +23,7 @@ export function CategoryIcon({
   className?: string;
 }) {
   const IconCmp = resolveCategoryIcon(icon);
-  return <IconCmp weight="duotone" className={cn("h-4 w-4", className)} />;
+  return <IconCmp className={cn("h-4 w-4", className)} />;
 }
 
 /** Category icon on a tinted square, as in the category settings list. */
@@ -40,6 +40,7 @@ export function CategoryIconTile({
 }) {
   return (
     <span
+      data-slot="icon-tile"
       className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded-md", className)}
       style={{
         backgroundColor: color ? `${color}1F` : "var(--muted)",

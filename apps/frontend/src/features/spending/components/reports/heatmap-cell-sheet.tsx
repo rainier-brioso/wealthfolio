@@ -1,4 +1,5 @@
 import type { SpendingDateRange } from "../../lib/date-range-params";
+import { activityTexts } from "@/lib/activity-utils";
 import type { TFunction } from "i18next";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
@@ -6,7 +7,7 @@ import { Link } from "react-router-dom";
 
 import { useAccounts } from "@/hooks/use-accounts";
 import { useBalancePrivacy } from "@/hooks/use-balance-privacy";
-import type { Account, Activity } from "@/lib/types";
+import type { Account } from "@/lib/types";
 import { cn, formatDateISO, resolveDisplayTimezone } from "@/lib/utils";
 import {
   Icons,
@@ -25,12 +26,14 @@ import {
 import { createFormatter } from "@wealthfolio/ui/lib/formatting";
 import { getVisibleSpendingAmount, isCashActivityOutflow } from "../../lib/constants";
 import { createZonedDayHourFormatter } from "../../lib/timezone";
+import { secondaryTexts } from "../../lib/transactions-helpers";
+import type { CashActivity } from "../../types/cash-activity";
 
 interface HeatmapCellSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Pre-filtered activities for the selected weekday + hour bucket. */
-  activities: Activity[];
+  activities: CashActivity[];
   /** Localized weekday name (e.g. "Mon"). Null while closed. */
   dayLabel: string | null;
   /** Hour-of-day 0..23 of the bucket. Null while closed. */
@@ -128,18 +131,12 @@ export function HeatmapCellSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        className="flex w-full flex-col gap-0 p-0 sm:max-w-lg"
-        // SheetContent injects an inline paddingTop (safe-area + 1.5rem) that a
-        // className can't override. Zero it here and reapply safe-area inside
-        // the header so the gradient runs edge-to-edge from the very top.
-        style={{ paddingTop: 0 }}
-      >
+      <SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-lg">
         {/* ── Header ─────────────────────────────────────────────────── */}
         <header
           className="border-border/60 relative border-b px-6 pb-5"
           style={{
-            paddingTop: "calc(env(safe-area-inset-top, 0px) + 1.5rem)",
+            paddingTop: "1.5rem",
             backgroundImage:
               "linear-gradient(to bottom, color-mix(in oklch, var(--heatmap-accent) 25%, transparent) 0%, color-mix(in oklch, var(--heatmap-accent) 10%, transparent) 55%, transparent 100%)",
           }}
@@ -241,6 +238,8 @@ export function HeatmapCellSheet({
                       );
                       const isOutlier =
                         isOutflow && stats.median > 0 && safeAmt >= stats.median * 3;
+                      const texts = activityTexts(it.description, it.notes);
+                      const secondary = secondaryTexts(it, it.payee);
                       return (
                         <li
                           key={it.id}
@@ -249,7 +248,7 @@ export function HeatmapCellSheet({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
                               <span className="text-foreground truncate text-sm leading-tight font-medium">
-                                {it.notes ?? (
+                                {it.payee?.name || texts.description || texts.note || (
                                   <span className="text-muted-foreground italic">
                                     {it.activityType.toLowerCase()}
                                   </span>
@@ -261,6 +260,14 @@ export function HeatmapCellSheet({
                                 </span>
                               )}
                             </div>
+                            {secondary ? (
+                              <div
+                                dir="auto"
+                                className="text-muted-foreground text-2xs mt-0.5 truncate"
+                              >
+                                {secondary}
+                              </div>
+                            ) : null}
                             <div className="text-muted-foreground/80 text-2xs mt-0.5 flex items-center gap-1 leading-tight">
                               <span className="tabular-nums">
                                 {formatZonedTime(it.activityDate, zonedFormatting)}
@@ -340,19 +347,19 @@ function Stat({
 interface WeekGroup {
   key: string;
   label: string;
-  items: Activity[];
+  items: CashActivity[];
   total: number;
 }
 
 /** Bucket activities into Monday-anchored ISO weeks, newest first. */
 function groupByWeek(
-  activities: Activity[],
+  activities: CashActivity[],
   accountById: Map<string, Account>,
   timezone: string | null | undefined,
   t: TFunction,
   formatting: Pick<FormattingApi, "formatCalendarDate">,
 ): WeekGroup[] {
-  const byKey = new Map<string, { label: string; items: Activity[] }>();
+  const byKey = new Map<string, { label: string; items: CashActivity[] }>();
   const getZonedDayHour = createZonedDayHourFormatter(timezone);
   for (const it of activities) {
     const d = new Date(it.activityDate);

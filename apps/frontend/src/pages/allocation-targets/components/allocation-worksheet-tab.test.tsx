@@ -71,7 +71,7 @@ vi.mock("../hooks/use-allocation-worksheet", () => ({
 }));
 vi.mock("@/adapters", () => ({
   getHoldingsList: vi.fn((filter: { accountId: string }) =>
-    Promise.resolve(holdingsFor(filter.accountId)),
+    Promise.resolve({ holdings: holdingsFor(filter.accountId), incompleteAccounts: [] }),
   ),
   getAssetTaxonomyAssignments: vi.fn(() => Promise.resolve([])),
   listTargetConstraints: vi.fn(() => Promise.resolve(constraintsRef.current)),
@@ -146,6 +146,7 @@ function holdingsFor(accountId: string): Holding[] {
       holdingType: HoldingType.SECURITY,
       instrument: { id: "vti", symbol: "VTI", name: "Total market", currency: "USD" },
       quantity: 10,
+      price: 100,
       marketValue: { local: 1000, base: 1000 },
     } as Holding,
   ];
@@ -349,6 +350,34 @@ describe("AllocationWorksheetTab regeneration (§5)", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("does not calculate a worksheet from a partial valuation", async () => {
+    const priced = holdingsFor("acc-1")[0];
+    holdingsRef.current = {
+      "acc-1": [priced, { ...priced, id: "unpriced", marketValue: { local: null, base: null } }],
+    };
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <AllocationWorksheetTab
+              profile={profile}
+              driftReport={driftReport}
+              accountScope={{ type: "all" }}
+              sourceVersion="source-1"
+              isSourceLoading={false}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent(/holdings are unavailable/i);
+      expect(generateMock).not.toHaveBeenCalled();
+      expect(previewMock).not.toHaveBeenCalled();
+    } finally {
+      holdingsRef.current = null;
+    }
   });
 
   it.each([
@@ -1536,6 +1565,25 @@ describe("AllocationWorksheetTab account allocation (§6)", () => {
     expect(screen.getByRole("button", { name: "2 accounts" })).toBeInTheDocument();
   });
 
+  it.each([
+    { label: "a quote", price: 100, steps: true },
+    { label: "only its cost", price: null, steps: false },
+  ])(
+    "steps by units for a holding valued at $label only with a price",
+    async ({ price, steps }) => {
+      // The core prices a line only from a quote, so it resolves none here and
+      // the controls fall back to the holding.
+      accountsRef.current = [account("acc-1", "Brokerage")];
+      holdingsRef.current = { "acc-1": [{ ...holdingsFor("acc-1")[0], price }] };
+      previewMock.mockResolvedValue({ ...previewResult, lines: [] });
+      const user = await renderWorksheet();
+      await calculateFromTarget(user);
+
+      expect(screen.getByLabelText("Adjustment for VTI")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Add one unit of VTI" }) !== null).toBe(steps);
+    },
+  );
+
   it("lets a change placed whole in one account follow its total there", async () => {
     accountsRef.current = [account("acc-1", "Brokerage"), account("acc-2", "Retirement")];
     heldAccountIds.current = ["acc-1"];
@@ -1890,6 +1938,75 @@ describe("AllocationWorksheetTab account allocation (§6)", () => {
     expect(retirement).toHaveTextContent("Retirement · 1 entry");
     expect(totalOf(retirement)).toHaveTextContent("Total−$200.00$200.00 left");
   });
+
+  it.each(["ltr", "rtl"] as const)(
+    "opens review warnings with hover, touch, and keyboard in %s",
+    async (direction) => {
+      accountsRef.current = [account("acc-1", "Brokerage")];
+      const warning = (id: string, message: string) => ({
+        id,
+        kind: "stale_quote",
+        lineId: "l1",
+        message,
+        acknowledgementRequired: false,
+      });
+      previewMock.mockResolvedValue({
+        ...previewResult,
+        lines: [
+          previewLine({ lineId: "l1", estimatedAmount: 1000, quantity: 10 }),
+          previewLine({ lineId: "l2", assetId: "bnd", symbol: "BND", name: "Bonds" }),
+        ],
+        warnings: [
+          warning("w1", "VTI is priced from a dated quote."),
+          warning("w2", "VTI is converted at a dated rate."),
+        ],
+      } as unknown as AllocationWorksheetResult);
+      const user = await renderWorksheet(driftReport, profile, "US", direction);
+      await waitFor(() => expect(previewMock).toHaveBeenCalled(), { timeout: 2000 });
+
+      await goTo(user, "Review");
+
+      const trigger = await screen.findByRole("button", { name: "2 warnings" });
+      expect(trigger).not.toHaveAttribute("title");
+      // A line without warnings shows nothing in their place.
+      const review = trigger.closest<HTMLElement>("[data-review-account]")!;
+      expect(within(review).getAllByText(/warning/)).toHaveLength(1);
+      const expectDetails = async () => {
+        const dialog = await screen.findByRole("dialog", { name: "2 warnings" });
+        expect(within(dialog).getByText("VTI is priced from a dated quote.")).toBeVisible();
+        expect(within(dialog).getByText("VTI is converted at a dated rate.")).toBeVisible();
+      };
+      const expectClosed = () =>
+        waitFor(() =>
+          expect(screen.queryByRole("dialog", { name: "2 warnings" })).not.toBeInTheDocument(),
+        );
+
+      await user.hover(trigger);
+      await expectDetails();
+      await user.unhover(trigger);
+      await expectClosed();
+
+      await user.pointer({ keys: "[TouchA]", target: trigger });
+      await expectDetails();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      await user.pointer({ keys: "[TouchA]", target: screen.getByText("VTI") });
+      await expectClosed();
+
+      // Tab from the units just before it, as a keyboard user would.
+      within(trigger.closest("li")!)
+        .getByRole("button", { name: (name) => stripBidiControls(name) === "≈ 10 units" })
+        .focus();
+      await user.tab();
+      expect(trigger).toHaveFocus();
+      for (const key of ["{Enter}", " "]) {
+        await user.keyboard(key);
+        await expectDetails();
+        await user.keyboard("{Escape}");
+        await expectClosed();
+        expect(trigger).toHaveFocus();
+      }
+    },
+  );
 
   it("tells apart accounts that share a name wherever the name stands alone", async () => {
     accountsRef.current = [
@@ -2413,6 +2530,7 @@ describe("AllocationWorksheetTab Amounts panel", () => {
               currency: "USD",
             },
             quantity: 10,
+            price: security.value / 10,
             marketValue: { local: security.value, base: security.value },
           }) as Holding,
       ),
@@ -2859,6 +2977,7 @@ describe("AllocationWorksheetTab Setup", () => {
       holdingType: HoldingType.SECURITY,
       instrument: { id: assetId, symbol, name: symbol, currency: "USD" },
       quantity: 10,
+      price: value / 10,
       marketValue: { local: value, base: value },
     }) as Holding;
 

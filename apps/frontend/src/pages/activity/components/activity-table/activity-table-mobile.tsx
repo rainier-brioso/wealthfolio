@@ -5,6 +5,7 @@ import {
   calculateActivityValue,
   formatSplitRatio,
   isAssetBackedIncomeActivity,
+  isAssetBackedIncomeSubtype,
   isCashActivity,
   isCashTransfer,
   isConversionRow,
@@ -84,8 +85,12 @@ interface ActivityTableMobileProps {
   onDuplicate: (activity: ActivityDetails) => Promise<void>;
   onLinkTransfer?: (activity: ActivityDetails) => void;
   onUnlinkTransfer?: (activity: ActivityDetails) => void;
+  /** Each account's type by id, for the row menu's card actions. */
+  accountTypeById?: ReadonlyMap<string, string>;
   filtersActive?: boolean;
   onAdd?: () => void;
+  /** Show an "Import from file" button next to the add button when there are no activities. */
+  onImport?: () => void;
   /** Show a "Connect Account" button next to the add button when there are no activities. */
   showConnectAccountLink?: boolean;
   onClearFilters?: () => void;
@@ -106,8 +111,10 @@ export const ActivityTableMobile = ({
   onDuplicate,
   onLinkTransfer,
   onUnlinkTransfer,
+  accountTypeById,
   filtersActive = false,
   onAdd,
+  onImport,
   showConnectAccountLink = false,
   onClearFilters,
   onLoadMore,
@@ -186,44 +193,52 @@ export const ActivityTableMobile = ({
 
   if (activities.length === 0) {
     return (
-      <Empty>
-        <EmptyHeader>
-          <EmptyMedia variant="icon">
-            <Icons.Activity />
-          </EmptyMedia>
-          <EmptyTitle>{t("activity:table.no_activities")}</EmptyTitle>
-          <EmptyDescription>
-            {filtersActive
-              ? t("activity:table.no_activities_filtered")
-              : t("activity:table.no_activities_desc")}
-          </EmptyDescription>
-        </EmptyHeader>
-        <EmptyContent>
-          {filtersActive ? (
-            onClearFilters ? (
-              <Button variant="outline" onClick={onClearFilters}>
-                {t("activity:table.clear_filters")}
-              </Button>
-            ) : null
-          ) : onAdd ? (
-            <div className="flex flex-col items-center gap-3 sm:flex-row">
-              <Button onClick={onAdd}>
-                <Icons.Plus className="me-2 h-4 w-4" aria-hidden="true" />
-                {t("activity:add_activity")}
-              </Button>
-              {showConnectAccountLink && (
-                <Link
-                  to={connectPagePath("activities_empty")}
-                  className={buttonVariants({ variant: "outline" })}
-                >
-                  <Icons.CloudSync2 className="me-2 h-4 w-4" aria-hidden="true" />
-                  {t("activity:page.connect_account")}
-                </Link>
-              )}
-            </div>
-          ) : null}
-        </EmptyContent>
-      </Empty>
+      <div className="py-16">
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Icons.Activity />
+            </EmptyMedia>
+            <EmptyTitle>{t("activity:table.no_activities")}</EmptyTitle>
+            <EmptyDescription>
+              {filtersActive
+                ? t("activity:table.no_activities_filtered")
+                : t("activity:table.no_activities_desc")}
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            {filtersActive ? (
+              onClearFilters ? (
+                <Button variant="outline" onClick={onClearFilters}>
+                  {t("activity:table.clear_filters")}
+                </Button>
+              ) : null
+            ) : onAdd ? (
+              <div className="flex flex-col items-center gap-3 sm:flex-row">
+                <Button onClick={onAdd}>
+                  <Icons.Plus className="me-2 h-4 w-4" aria-hidden="true" />
+                  {t("activity:add_transaction")}
+                </Button>
+                {onImport && (
+                  <Button variant="outline" onClick={onImport}>
+                    <Icons.Import className="me-2 h-4 w-4" aria-hidden="true" />
+                    {t("activity:page.import_from_csv")}
+                  </Button>
+                )}
+                {showConnectAccountLink && (
+                  <Link
+                    to={connectPagePath("activities_empty")}
+                    className={buttonVariants({ variant: "outline" })}
+                  >
+                    <Icons.CloudSync2 className="me-2 h-4 w-4" aria-hidden="true" />
+                    {t("activity:page.connect_account")}
+                  </Link>
+                )}
+              </div>
+            ) : null}
+          </EmptyContent>
+        </Empty>
+      </div>
     );
   }
 
@@ -237,6 +252,9 @@ export const ActivityTableMobile = ({
     const isTransferActivity =
       activityType === ActivityType.TRANSFER_IN || activityType === ActivityType.TRANSFER_OUT;
     const isAssetBackedIncome = isAssetBackedIncomeActivity(activityType, symbol, activity.assetId);
+    // A cash dividend names its paying asset too; only the subtype says the
+    // income arrived as units with a price.
+    const isIncomeInKind = isAssetBackedIncomeSubtype(activityType, activity.subtype);
     const isCash = isTransferActivity
       ? isCashTransfer(activityType, symbol, activity.assetId)
       : isCashActivity(activityType) && !isAssetBackedIncome;
@@ -364,6 +382,7 @@ export const ActivityTableMobile = ({
               onDuplicate={onDuplicate}
               onLinkTransfer={onLinkTransfer}
               onUnlinkTransfer={onUnlinkTransfer}
+              accountType={accountTypeById?.get(activity.accountId)}
               touch
             />
           </div>
@@ -425,6 +444,7 @@ export const ActivityTableMobile = ({
               onDuplicate={onDuplicate}
               onLinkTransfer={onLinkTransfer}
               onUnlinkTransfer={onUnlinkTransfer}
+              accountType={accountTypeById?.get(activity.accountId)}
               touch
             />
           </div>
@@ -477,10 +497,10 @@ export const ActivityTableMobile = ({
                 {activity.activityType === "SPLIT"
                   ? t("activity:table.ratio")
                   : (isCashActivity(activity.activityType) &&
-                        !isAssetBackedIncome &&
+                        !isIncomeInKind &&
                         !isSecuritiesTransfer(activity.activityType, symbol, activity.assetId)) ||
                       isCashTransfer(activity.activityType, symbol, activity.assetId) ||
-                      (isIncomeActivity(activity.activityType) && !isAssetBackedIncome)
+                      (isIncomeActivity(activity.activityType) && !isIncomeInKind)
                     ? t("activity:form.label_amount")
                     : isOptionActivity
                       ? t("activity:table.premium")
@@ -492,10 +512,10 @@ export const ActivityTableMobile = ({
                 ) : activity.activityType === "SPLIT" ? (
                   formatSplitRatio(Number(activity.amount))
                 ) : (isCashActivity(activity.activityType) &&
-                    !isAssetBackedIncome &&
+                    !isIncomeInKind &&
                     !isSecuritiesTransfer(activity.activityType, symbol, activity.assetId)) ||
                   isCashTransfer(activity.activityType, symbol, activity.assetId) ||
-                  (isIncomeActivity(activity.activityType) && !isAssetBackedIncome) ? (
+                  (isIncomeActivity(activity.activityType) && !isIncomeInKind) ? (
                   <AmountDisplay
                     value={Number(activity.amount)}
                     currency={activity.currency}

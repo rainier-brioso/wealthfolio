@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
+import { useIsMobileViewport } from "@/hooks/use-platform";
 import { useDateFormatting, useNumberFormatting } from "@wealthfolio/ui";
 import {
   discardDatabaseBackupImport,
@@ -49,6 +50,7 @@ export function BackupImportDialog({
   const formatting = useDateFormatting();
   const id = useId();
   const reduceMotion = useReducedMotion();
+  const isMobile = useIsMobileViewport();
   const [restored, setRestored] = useState(false);
   const stepHeading = useRef<HTMLHeadingElement>(null);
   const scrollBody = useRef<HTMLDivElement>(null);
@@ -204,6 +206,13 @@ export function BackupImportDialog({
         // A running restore can't be dismissed.
         if (pending === "restore") {
           details.cancel();
+          return;
+        }
+        // Escape (Android's Back) on a phone's preview goes back to choosing the
+        // file, as the footer's Back does, instead of closing the dialog.
+        if (isMobile && details.reason === "escape-key" && preview && !initialPreview && !pending) {
+          details.cancel();
+          back();
           return;
         }
         close();
@@ -418,7 +427,7 @@ export function BackupImportDialog({
                 {error && <BackupAlert error={error} />}
               </motion.div>
             </div>
-            <DialogFooter className="bg-background shrink-0 border-t px-6 pt-4 pb-[max(1.5rem,var(--inset-bottom))] sm:pb-6">
+            <DialogFooter className="bg-background shrink-0 border-t px-6 pt-4 pb-6 sm:pb-6">
               <Button
                 type="button"
                 variant="ghost"

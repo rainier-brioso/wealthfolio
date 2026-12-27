@@ -8,6 +8,7 @@ import {
 import { AccountSelector } from "@/components/account-selector";
 import TickerSearchInput from "@/components/ticker-search";
 import { Button } from "@wealthfolio/ui/components/ui/button";
+import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { IMPORT_REQUIRED_FIELDS } from "@/lib/constants";
 import {
   Account,
@@ -33,12 +34,17 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { findMappedActivityType } from "../utils/activity-type-mapping";
 import { ACTIVITY_SKIP } from "../utils/draft-utils";
+import {
+  allowedMappedActivityType,
+  mappableActivityTypes,
+  unmappedColumnLabelKey,
+} from "../utils/mapping-fields";
 
 const SKIP_FIELD_VALUE = "__skip__";
 
 // Shared style for all mapping popover triggers — matches standard input look at sm size
 // py-1 fits the padding to h-8: with the select's and account picker's py-2, their 16px content
-// overflows by 1px, which shows a scrollbar where globals.css makes .flex elements scroll.
+// would overflow the trigger by 1px.
 const MAPPING_TRIGGER_CLASS = "h-8 py-1 rounded-md text-xs font-normal";
 
 // Dashed style for unmapped/empty mapping triggers — orange dashed border to signal action needed
@@ -51,6 +57,7 @@ export function MappingHeaderCell({
   headers,
   requiredFields = IMPORT_REQUIRED_FIELDS,
   allowedActivityTypes,
+  headerFields,
   handleColumnMapping,
 }: {
   field: ImportFormat;
@@ -58,9 +65,11 @@ export function MappingHeaderCell({
   headers: string[];
   requiredFields?: readonly ImportFormat[];
   allowedActivityTypes?: readonly ActivityType[];
+  // The fields that read each header, so the picker can name a header's other fields
+  headerFields?: ReadonlyMap<string, readonly ImportFormat[]>;
   handleColumnMapping: (field: ImportFormat, value: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [editingHeader, setEditingHeader] = useState<ImportFormat | null>(null);
   const mappedHeader = mapping.fieldMappings[field];
   const displayHeader = Array.isArray(mappedHeader) ? mappedHeader[0] : mappedHeader;
@@ -74,18 +83,14 @@ export function MappingHeaderCell({
     ? headers.includes(displayHeader) || isCalculatedMapping(displayHeader)
     : false;
   const isEditing = editingHeader === field || !isMapped;
+  // An ISIN identifies the asset on its own, so the symbol column stays optional.
   const isRequired =
     requiredFields.includes(field) &&
     !(
       field === ImportFormat.SYMBOL &&
       importFieldMapped(ImportFormat.ISIN, mapping.fieldMappings, headers)
     );
-  const skipLabel =
-    field === ImportFormat.CURRENCY
-      ? t("activity:import.mapping.accountCurrency")
-      : field === ImportFormat.ACCOUNT
-        ? t("activity:import.mapping.defaultAccount")
-        : t("activity:import.mapping.ignore");
+  const skipLabel = t(unmappedColumnLabelKey(field));
 
   return (
     <div>
@@ -147,11 +152,28 @@ export function MappingHeaderCell({
                 {t("activity:import.mapping.calculatedUnitPrice")}
               </SelectItem>
             )}
-            {headers.map((header) => (
-              <SelectItem key={header || "-"} value={header || "-"}>
-                {header || "-"}
-              </SelectItem>
-            ))}
+            {headers.map((header) => {
+              // One column can feed two fields, so a used header stays selectable
+              const otherFields = headerFields?.get(header)?.filter((f) => f !== field) ?? [];
+              return (
+                <SelectItem key={header || "-"} value={header || "-"} label={header || "-"}>
+                  {otherFields.length > 0 ? (
+                    // The name keeps its own direction beside the note, and a space, not a
+                    // margin, lets the option's accessible name read the note apart
+                    <>
+                      <bdi>{header || "-"}</bdi>{" "}
+                      <span className="text-muted-foreground text-xs">
+                        {t("activity:import.mapping.usedBy", {
+                          fields: new Intl.ListFormat(i18n.language).format(otherFields),
+                        })}
+                      </span>
+                    </>
+                  ) : (
+                    header || "-"
+                  )}
+                </SelectItem>
+              );
+            })}
           </SelectContent>
         </Select>
       ) : (
@@ -205,7 +227,10 @@ function ActivityTypeDisplayCell({
         </span>
         {showSubtype && <span className="text-muted-foreground text-2xs ms-1">{subtype}</span>}
       </div>
-      <span className="text-muted-foreground shrink-0">→</span>
+      <Icons.ArrowRight
+        className="text-muted-foreground size-3.5 shrink-0 rtl:rotate-180"
+        aria-hidden="true"
+      />
       <div className="ms-auto">
         {appType ? (
           <Badge
@@ -225,13 +250,10 @@ function ActivityTypeDisplayCell({
         ) : (
           <SearchableSelect
             options={[
-              ...Object.values(ActivityType)
-                .filter(
-                  (t) =>
-                    t !== ActivityType.UNKNOWN &&
-                    (!allowedActivityTypes || allowedActivityTypes.includes(t)),
-                )
-                .map((type) => ({ value: type, label: getActivityTypeLabel(type) })),
+              ...mappableActivityTypes(allowedActivityTypes).map((type) => ({
+                value: type,
+                label: getActivityTypeLabel(type),
+              })),
               {
                 value: ACTIVITY_SKIP,
                 label: t("activity:import.mapping.skip"),
@@ -288,7 +310,10 @@ function AccountIdDisplayCell({
         <span className="text-muted-foreground shrink-0 truncate text-xs" title={trimmedAccountId}>
           {trimmedAccountId}
         </span>
-        <span className="text-muted-foreground shrink-0">→</span>
+        <Icons.ArrowRight
+          className="text-muted-foreground size-3.5 shrink-0 rtl:rotate-180"
+          aria-hidden="true"
+        />
         <Badge
           variant="secondary"
           className="hover:bg-secondary/80 ms-auto cursor-pointer text-xs transition-colors"
@@ -311,7 +336,10 @@ function AccountIdDisplayCell({
       >
         {sourceLabel}
       </span>
-      <span className="text-muted-foreground shrink-0">→</span>
+      <Icons.ArrowRight
+        className="text-muted-foreground size-3.5 shrink-0 rtl:rotate-180"
+        aria-hidden="true"
+      />
       <div className="ms-auto min-w-45">
         <AccountSelector
           selectedAccount={selectedAccount}
@@ -366,7 +394,10 @@ function SymbolDisplayCell({
         >
           {csvSymbol || "-"}
         </span>
-        <span className="text-muted-foreground shrink-0">→</span>
+        <Icons.ArrowRight
+          className="text-muted-foreground size-3.5 shrink-0 rtl:rotate-180"
+          aria-hidden="true"
+        />
         <div className="ms-auto min-w-45">
           <TickerSearchInput
             defaultValue={mappedSymbol || ""}
@@ -389,7 +420,10 @@ function SymbolDisplayCell({
         <span className="text-muted-foreground shrink-0 truncate text-xs" title={csvSymbol}>
           {csvSymbol}
         </span>
-        <span className="text-muted-foreground shrink-0">→</span>
+        <Icons.ArrowRight
+          className="text-muted-foreground size-3.5 shrink-0 rtl:rotate-180"
+          aria-hidden="true"
+        />
         <Badge
           variant="secondary"
           className="hover:bg-secondary/80 ms-auto cursor-pointer text-xs transition-colors"
@@ -462,12 +496,7 @@ export function MappingCell({
   // Special fields with custom renderers
   if (field === ImportFormat.ACTIVITY_TYPE) {
     const mappedType = findMappedActivityType(value, mapping.activityMappings) as string | null;
-    const appType =
-      mappedType === ACTIVITY_SKIP ||
-      !allowedActivityTypes ||
-      allowedActivityTypes.includes(mappedType as ActivityType)
-        ? mappedType
-        : null;
+    const appType = allowedMappedActivityType(mappedType, allowedActivityTypes);
     const subtype = getMappedValue(row, ImportFormat.SUBTYPE)?.trim();
     return (
       <ActivityTypeDisplayCell

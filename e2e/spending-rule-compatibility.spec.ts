@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./fixtures";
 import { BASE_URL } from "./helpers";
 
 for (const direction of ["ltr", "rtl"]) {
@@ -66,10 +66,7 @@ for (const direction of ["ltr", "rtl"]) {
         accountId: account.id,
       });
 
-      await page.goto(`${BASE_URL}/import?dir=${direction}`);
-      await page.getByRole("combobox", { name: /Select an account/i }).click();
-      await page.getByPlaceholder("Search accounts...").fill(account.name);
-      await page.getByRole("option", { name: `${account.name} (USD)`, exact: true }).click();
+      await page.goto(`${BASE_URL}/import?account=${account.id}&dir=${direction}`);
       await page.locator('input[type="file"]').setInputFiles({
         name: `savings-withdrawal-${direction}.csv`,
         mimeType: "text/csv",
@@ -77,7 +74,7 @@ for (const direction of ["ltr", "rtl"]) {
           `date,activityType,amount,currency,comment\n${new Date().toISOString().slice(0, 10)},WITHDRAWAL,100,USD,${note}\n`,
         ),
       });
-      await expect(page.getByText("CSV Preview")).toBeVisible();
+      await expect(page.getByText("File Preview")).toBeVisible();
       for (const name of [
         /Configure Mapping/i,
         /Review Transactions/i,

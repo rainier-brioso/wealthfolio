@@ -1,3 +1,5 @@
+import { SPENDING_ENTRY_PATH } from "./features/spending/lib/activity-entry";
+import SpendingActivityPage from "./features/spending/pages/spending-activity-page";
 import { memo, useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation, type Location } from "react-router-dom";
 
@@ -8,15 +10,18 @@ import {
 } from "@/addons/addons-runtime-context";
 import { AddonIframeRoute } from "@/addons/iframe/addon-iframe-route";
 import ConnectPage from "@/features/wealthfolio-connect/pages/connect-page";
+import ReviewAccountsPage from "@/features/wealthfolio-connect/pages/review-accounts-page";
 import ActivityManagerPage from "@/pages/activity/activity-manager-page";
 import ActivityPage from "@/pages/activity/activity-page";
 import ActivityImportPage from "@/pages/activity/import/activity-import-page";
+import { TransferReviewPage } from "@/pages/activity/transfer-review/transfer-review-page";
 import AssetsPage from "@/pages/asset/assets-page";
 import PortfolioPage from "@/pages/dashboard/portfolio-page";
 import HoldingsPage from "@/pages/holdings/holdings-page";
 import PortfolioInsightsPage from "@/pages/insights/portfolio-insights";
 import NotFoundPage from "@/pages/not-found";
 import SettingsAccountsPage from "@/pages/settings/accounts/accounts-page";
+import SettingsInstitutionsPage from "@/pages/settings/accounts/institutions/institutions-page";
 import PortfoliosPage from "@/pages/settings/portfolios/portfolios-page";
 import SettingsAppearancePage from "@/pages/settings/appearance/appearance-page";
 import SettingsLayout from "@/pages/settings/settings-layout";
@@ -29,6 +34,7 @@ import AddonSettingsPage from "./pages/settings/addons/addon-settings";
 import AgentAccessPage from "./pages/settings/agent-access/agent-access-page";
 import AiProvidersPage from "./pages/settings/ai-providers/ai-providers-page";
 import ContributionLimitPage from "./pages/settings/contribution-limits/contribution-limits-page";
+import { ContributionLimitDetailPage } from "./pages/settings/contribution-limits/contribution-limit-detail-page";
 import ExportSettingsPage from "./pages/settings/exports/exports-page";
 import GeneralSettingsPage from "./pages/settings/general/general-page";
 import MarketDataImportPage from "./pages/settings/market-data/market-data-import-page";
@@ -40,6 +46,7 @@ import SpendingBudgetPage from "./features/spending/pages/spending-budget-page";
 import SpendingSettingsPage from "./pages/settings/spending/spending-settings-page";
 import SpendingSettingsCategoriesPage from "./pages/settings/spending/categories/spending-categories-page";
 import SpendingSettingsEventsPage from "./pages/settings/spending/events/spending-events-page";
+import SpendingSettingsPayeesPage from "./pages/settings/spending/payees/spending-payees-page";
 import SpendingSettingsRulesPage from "./pages/settings/spending/rules/spending-rules-page";
 import SpendingSetupPage from "./pages/settings/spending/setup/spending-setup-page";
 import GoalsDashboardPage from "@/features/goals/pages/goals-dashboard-page";
@@ -90,7 +97,12 @@ export const AppScreenRoutes = memo(function AppScreenRoutes({ location }: AppSc
       <Route index element={<PortfolioPage />} />
       <Route path="dashboard" element={<PortfolioPage />} />
       <Route path="activities" element={<ActivityPage />} />
+      <Route
+        path="activities/add"
+        element={<ActivityPage key="transfer-holdings" initialAction="transfer-holdings" />}
+      />
       <Route path="activities/manage" element={<ActivityManagerPage />} />
+      <Route path="activities/transfers" element={<TransferReviewPage />} />
       <Route path="holdings" element={<HoldingsPage />} />
       <Route path="holdings/:assetId" element={<AssetProfilePage />} />
       <Route path="import" element={<ActivityImportPage />} />
@@ -101,12 +113,14 @@ export const AppScreenRoutes = memo(function AppScreenRoutes({ location }: AppSc
       <Route path="health" element={<HealthPage />} />
       <Route path="assistant" element={<AiAssistantPage />} />
       <Route path="connect" element={<ConnectPage />} />
+      <Route path="connect/review" element={<ReviewAccountsPage />} />
       <Route path="allocation-targets" element={<Navigate to="/insights?tab=overview" replace />} />
       <Route path="goals" element={<GoalsDashboardPage />} />
       <Route path="goals/new" element={<GoalNewPage />} />
       <Route path="goals/:goalId/guide" element={<GoalRetirementGuidePage />} />
       <Route path="goals/:goalId" element={<GoalDetailPage />} />
       <Route path="spending/insights" element={<SpendingInsightsRedirect />} />
+      <Route path={SPENDING_ENTRY_PATH} element={<SpendingActivityPage />} />
       <Route path="spending/budget" element={<SpendingBudgetPage />} />
       {/* Dynamic addon routes */}
       {dynamicRoutes.map(({ path, addonId, routeId }) => (
@@ -120,14 +134,17 @@ export const AppScreenRoutes = memo(function AppScreenRoutes({ location }: AppSc
         <Route index element={<GeneralSettingsPage />} />
         <Route path="general" element={<GeneralSettingsPage />} />
         <Route path="accounts" element={<SettingsAccountsPage />} />
+        <Route path="accounts/institutions" element={<SettingsInstitutionsPage />} />
         <Route path="portfolios" element={<PortfoliosPage />} />
         <Route path="appearance" element={<SettingsAppearancePage />} />
         <Route path="about" element={<AboutSettingsPage />} />
         <Route path="exports" element={<ExportSettingsPage />} />
         <Route path="contribution-limits" element={<ContributionLimitPage />} />
+        <Route path="contribution-limits/:limitId" element={<ContributionLimitDetailPage />} />
         <Route path="spending" element={<SpendingSettingsPage />} />
         <Route path="spending/categories" element={<SpendingSettingsCategoriesPage />} />
         <Route path="spending/events" element={<SpendingSettingsEventsPage />} />
+        <Route path="spending/payees" element={<SpendingSettingsPayeesPage />} />
         <Route path="spending/rules" element={<SpendingSettingsRulesPage />} />
         <Route path="spending/setup" element={<SpendingSetupPage />} />
         <Route path="market-data" element={<MarketDataSettingsPage />} />

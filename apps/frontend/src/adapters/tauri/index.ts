@@ -50,7 +50,6 @@ export type {
   BackendSyncCycleResult,
   BackendSyncBackgroundEngineResult,
   BackendSyncSnapshotUploadResult,
-  EphemeralKeyPair,
   DataExportResult,
   McpServerStatus,
   AgentAccessStatus,
@@ -93,7 +92,7 @@ export * from "../shared/accounts";
 
 // Activity Commands
 export * from "../shared/activities";
-export { parseCsv } from "./activities";
+export { interpretStatement, parseStatement } from "./activities";
 
 // Portfolio Commands
 export * from "../shared/portfolio";
@@ -112,9 +111,10 @@ export * from "../shared/taxonomies";
 
 // Alternative Assets Commands
 export * from "../shared/alternative-assets";
+export * from "../shared/exports";
 
-// Asset Logo Commands
-export * from "../shared/asset-logos";
+// Entity Image Commands
+export * from "../shared/entity-images";
 
 // Contribution Limits Commands
 export * from "../shared/contribution-limits";
@@ -130,6 +130,9 @@ export * from "../shared/secrets";
 
 // Addon Network Commands
 export * from "../shared/addon-network";
+
+// Institution Commands
+export * from "../shared/institutions";
 
 // Connect Commands (Broker + Device Sync + Auth)
 export * from "../shared/connect";
@@ -208,6 +211,10 @@ export {
   getAddonStorageItem,
   setAddonStorageItem,
   deleteAddonStorageItem,
+  registerAddonRedirectFlow,
+  pollAddonRedirectFlow,
+  releaseAddonRedirectFlow,
+  postAddonRedirectCallback,
 } from "./addons";
 
 // Agent Access Commands (embedded MCP server; PATs are web-only stubs)
@@ -251,6 +258,7 @@ export {
   listenBrokerSyncError,
   listenNavigateToRoute,
   listenDeepLink,
+  listenAddonRedirect,
   getCurrentDeepLinks,
 } from "./events";
 
@@ -264,22 +272,6 @@ export {
   stagePickedDatabaseFileForRestore,
   openUrlInBrowser,
 } from "./files";
-
-// Crypto Commands (sync crypto operations)
-export {
-  syncGenerateRootKey,
-  syncDeriveDek,
-  syncGenerateKeypair,
-  syncComputeSharedSecret,
-  syncDeriveSessionKey,
-  syncEncrypt,
-  syncDecrypt,
-  syncGeneratePairingCode,
-  syncHashPairingCode,
-  syncComputeSas,
-  syncGenerateDeviceId,
-  syncHmacSha256,
-} from "./crypto";
 
 // FIRE Planner (desktop-only feature)
 export {

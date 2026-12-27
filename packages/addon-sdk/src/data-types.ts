@@ -158,7 +158,6 @@ export interface Account {
   name: string;
   accountType: AccountType;
   group?: string;
-  balance: number;
   currency: string;
   isDefault: boolean;
   isActive: boolean;
@@ -204,6 +203,12 @@ export interface Activity {
 
   // Metadata
   notes?: string;
+  /**
+   * The statement's text, such as a bank's transaction description. Set by
+   * whoever creates the activity (an import, an add-on, the user) and editable
+   * like `notes`, the user's own text. A later import does not overwrite it.
+   */
+  description?: string | null;
   metadata?: Record<string, unknown>;
 
   // Source identity
@@ -243,7 +248,8 @@ export interface ActivityDetails {
   activityType: ActivityType;
   subtype?: string | null;
   status?: ActivityStatus;
-  date: Date;
+  /** RFC 3339 timestamp in UTC, e.g. `2026-11-30T00:00:00+00:00`. */
+  date: string;
   quantity: string | null;
   unitPrice: string | null;
   amount: string | null;
@@ -252,10 +258,14 @@ export interface ActivityDetails {
   currency: string;
   needsReview: boolean;
   comment?: string;
+  /** The source's statement text; `comment` is the user's note. */
+  description?: string | null;
   fxRate?: string | null;
-  createdAt: Date;
+  /** RFC 3339 timestamp in UTC. */
+  createdAt: string;
   assetId: string;
-  updatedAt: Date;
+  /** RFC 3339 timestamp in UTC. */
+  updatedAt: string;
   accountId: string;
   accountName: string;
   accountCurrency: string;
@@ -315,6 +325,27 @@ export interface ActivityCreate {
   status?: ActivityStatus;
   needsReview?: boolean;
   comment?: string | null;
+  /**
+   * The statement's text for the activity, such as a bank's transaction
+   * description. Any creator may set it; `comment` is the user's own note.
+   * Both can be edited later. Once it or `payee` is non-blank, `comment` no
+   * longer tells two otherwise identical activities apart, and the second is
+   * refused as a duplicate: if only `comment` tells yours apart, leave both
+   * out.
+   */
+  description?: string | null;
+  /**
+   * The other party's name as the source gives it, up to 200 characters. Set
+   * it only when the source has it on its own, apart from the description.
+   * In accounts that use Spending, Wealthfolio uses it to find or create the
+   * transaction's payee, unless a rule that sets a payee matches. Linked
+   * transfers and other transactions outside spending, income and saving get
+   * none, and a payee the user set or cleared by hand stays. This runs in the
+   * background after the write returns, so the payee may not show yet. Once
+   * it or `description` is non-blank, `comment` no longer tells two otherwise
+   * identical activities apart: see `description`.
+   */
+  payee?: string | null;
   fxRate?: string | number | null;
   metadata?: string | Record<string, unknown>;
 }
@@ -339,6 +370,8 @@ export interface ActivityUpdate {
   status?: ActivityStatus;
   needsReview?: boolean;
   comment?: string | null;
+  /** Omit to keep the stored description; null or "" clears it. */
+  description?: string | null;
   fxRate?: string | number | null;
   metadata?: string | Record<string, unknown>;
 }
@@ -388,6 +421,8 @@ interface InternalTransferPairRequestBase {
 
 /** Create both legs of a new internal transfer pair. */
 export interface CreateInternalTransferPairRequest extends InternalTransferPairRequestBase {
+  /** Stored on both legs. Change one leg's later with `activities.update`. */
+  description?: string | null;
   transferOutId?: never;
   transferInId?: never;
 }
@@ -474,7 +509,65 @@ export interface ActivityImport {
    * it; an import links a transfer's two legs itself.
    */
   sourceGroupId?: string;
+  /** The user's own note, stored as the activity's notes. */
   comment?: string;
+  /**
+   * The statement's text for the row, such as a bank's transaction
+   * description, stored as the activity's description. An import sets it only
+   * on the activities it creates, so it never overwrites an edit. Without a
+   * `sourceRecordId`, duplicate detection keys on it when present, else on
+   * `comment` when the row has no `payee` either, so send the same text in
+   * every import.
+   */
+  description?: string;
+  /**
+   * The other party's name as the source gives it, such as a bank's payee or
+   * merchant column, up to 200 characters. Set it only when the source has it
+   * on its own, apart from the description. Without a `sourceRecordId`,
+   * duplicate detection keys on it together with `description`; older rows
+   * can still be matched by it either way, so send it in every import or in
+   * none. In accounts that use Spending, Wealthfolio uses it to find or create
+   * the transaction's payee, unless a rule that sets a payee matches. Linked
+   * transfers and other transactions outside spending, income and saving get
+   * none, and a payee the user set or cleared by hand stays. This runs in the
+   * background after the import returns, so the payee may not show yet.
+   */
+  payee?: string;
+  /**
+   * Labelled lines that make up `fee` and `tax`, such as commission and stamp
+   * duty. Lines must add up to both totals or the row is rejected; they are
+   * stored in the activity's `metadata.charges` and change no calculation.
+   */
+  charges?: ActivityCharge[];
+  /**
+   * Your own ID for the transaction this row records, such as a statement's
+   * reference. A row with one is a duplicate of the activity your add-on
+   * imported with the same ID into the same account, whatever its values or
+   * comment, and is skipped like other duplicates. Keep each ID the same in
+   * every import and different for every separate transaction. A row with an
+   * ID also matches an activity it would match without one that was imported
+   * without an ID, so sending IDs doesn't import earlier rows again. The
+   * activity stores it as `addon:<your add-on id>:<ID>` in `sourceRecordId`.
+   * IDs are trimmed; blank IDs are treated as absent. Matching by ID is scoped
+   * to your add-on, but the values fallback can match any import without an ID
+   * in the account, including CSV or another add-on's imports.
+   */
+  sourceRecordId?: string;
+  /**
+   * Details to keep with the activity, stored in its metadata under
+   * `addons[<your add-on id>]`, apart from the keys Wealthfolio reads.
+   */
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * One labelled part of an activity's fee or tax, in the activity's currency
+ * (a GBp line is converted to GBP like the totals).
+ */
+export interface ActivityCharge {
+  category: 'fee' | 'tax';
+  label: string;
+  amount: number | string;
 }
 
 export interface ImportActivitiesSummary {
@@ -654,12 +747,15 @@ export interface CategorizationRuleInput {
    * edits/re-saves. Internally combined with your addon's id, so it can't
    * collide with another addon's ruleKey. Calling this again with the same
    * ruleKey updates the existing rule in place instead of creating a
-   * duplicate.
+   * duplicate, unless the user changed it to match a payee (see `saveRule`).
    */
   ruleKey: string;
   /** Shown in Wealthfolio's own Settings → Spending → Rules UI */
   name: string;
-  /** Text matched against the activity's notes/description */
+  /**
+   * Text matched against the activity's notes, its description and the payee
+   * name its source gave, each on its own.
+   */
   pattern: string;
   /** @default "contains" */
   matchType?: CategorizationRuleMatchType;
@@ -701,6 +797,8 @@ export type TransferLinkStatus = 'linked' | 'unlinked' | 'invalid';
 export type CashActivityStatusFilter =
   | 'all'
   | 'needs_review'
+  | 'no_payee'
+  | 'to_review'
   | 'uncategorized'
   | 'categorized';
 export type CashActivitySortField = 'date' | 'amount';
@@ -713,6 +811,8 @@ export interface CashActivitySearchRequest {
   categoryIds?: string[];
   subcategoryIds?: string[];
   eventIds?: string[];
+  /** Any of these payees. `"__none__"` is the transactions without one. */
+  payeeIds?: string[];
   status?: CashActivityStatusFilter;
   /** Inclusive RFC3339 timestamp. */
   startDate?: string;
@@ -726,12 +826,27 @@ export interface CashActivitySearchRequest {
   limit?: number;
 }
 
+/** A payee as Wealthfolio shows it. */
+export interface PayeeSummary {
+  id: string;
+  name: string;
+  brandKey?: string | null;
+  /** Ticker symbol whose bundled logo is the brand's. */
+  brandLogo?: string | null;
+  icon?: string | null;
+  color?: string | null;
+}
+
 /** A cash activity enriched with its spending classification and category assignments. */
 export interface CashActivity extends Activity {
   cashFlowBucket: CashFlowBucket;
   assignments: ActivityTaxonomyAssignment[];
   splits: ActivitySplit[];
   eventId?: string | null;
+  /** The payee to show; absent when there is none or it was deleted. */
+  payee?: PayeeSummary | null;
+  /** The name the source gave the payee. */
+  importedPayee?: string | null;
   transferLinkStatus?: TransferLinkStatus | null;
   /** Signed cash movement in the activity's own currency. */
   netAmount: number;
@@ -818,8 +933,8 @@ export interface SpendingReport {
 }
 
 export interface MonetaryValue {
-  local: number;
-  base: number;
+  local: number | null;
+  base: number | null;
 }
 
 export interface Lot {
@@ -880,7 +995,7 @@ export interface Holding {
   dayChange?: MonetaryValue | null;
   dayChangePct?: number | null;
   prevCloseValue?: MonetaryValue | null;
-  weight: number;
+  weight: number | null;
   asOfDate: string;
 }
 
@@ -1000,7 +1115,13 @@ export interface Settings {
   /** Text size name (small, default, large, extra-large). Absent on hosts without it. */
   textSize?: string;
   baseCurrency: string;
+  /** Return method the person chose: 'twr' time-weighted, 'irr' money-weighted; legacy 'valueReturn' reads as money-weighted. */
   defaultReturnMetric: 'twr' | 'irr' | 'valueReturn';
+  /**
+   * Yearly risk-free rate for the base currency, in percent with up to two decimals
+   * ("6.5"); absent without one. Saving an empty string removes it.
+   */
+  riskFreeRatePercent?: string | null;
   timezone?: string;
   onboardingCompleted: boolean;
   autoUpdateCheckEnabled: boolean;
@@ -1065,7 +1186,10 @@ export interface IncomeByAsset {
   kind: AssetKind;
   symbol: string;
   name: string;
+  /** Income of every type. */
   income: number;
+  /** The part of `income` that is dividends; absent on older hosts. */
+  dividendIncome?: number;
 }
 
 export interface IncomeSummary {
@@ -1202,6 +1326,7 @@ export interface ContributionLimit {
   accountIds?: string | null;
   startDate?: string | null;
   endDate?: string | null;
+  isRecurring?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1233,16 +1358,66 @@ export interface ReturnData {
 export interface PerformanceResult {
   scope: PerformanceScopeDescriptor;
   period: PerformancePeriod;
-  mode: ReturnMethod;
   returns: PerformanceReturns;
   attribution: PerformanceAttribution;
   risk: PerformanceRisk;
   dataQuality: PerformanceDataQuality;
   basisStatus?: BasisStatus;
   summary?: PerformanceSummary;
-  series: ReturnData[];
   isHoldingsMode?: boolean;
   isMixedTrackingMode?: boolean;
+  /** What the returns are built from. */
+  amounts?: PerformanceAmounts;
+  /** Transfers in the period that withhold the time- and money-weighted returns. */
+  unclassifiedTransfers?: PerformanceUnclassifiedTransfer[];
+}
+
+/** How the money in and out of a period is known. */
+export type PerformanceFlowKnowledge = 'confirmed' | 'inferred' | 'missing';
+
+/** The gain and capital of the accounts of one tracking mode in a mixed scope. */
+export interface PerformanceAmountsPart {
+  tracking: 'TRANSACTIONS' | 'HOLDINGS';
+  gain: number;
+  capital: number;
+}
+
+/**
+ * The amounts a period's return is built from, in the scope's currency. An
+ * amount that does not apply to the scope, or cannot be known, is missing.
+ */
+export interface PerformanceAmounts {
+  /**
+   * The day the amounts open on, when it is later than the period's start: an
+   * account that earned income before any money was put in is measured from
+   * the close before its first deposit.
+   */
+  startDate?: string | null;
+  startValue?: number | null;
+  /** Deposits and transfers in; purchases in an account that does not track cash. */
+  moneyIn?: number | null;
+  moneyOut?: number | null;
+  gain?: number | null;
+  endValue?: number | null;
+  /** What an ROI divides the gain by: book cost, or a mixed scope's capital. */
+  capital?: number | null;
+  flows: PerformanceFlowKnowledge;
+  /** A mixed scope's transactions accounts and its holdings accounts. */
+  parts?: PerformanceAmountsPart[];
+}
+
+/**
+ * A transfer that is neither matched to another account nor marked external;
+ * it withholds the time- and money-weighted returns of its period.
+ */
+export interface PerformanceUnclassifiedTransfer {
+  activityId: string;
+  accountId: string;
+  date: string;
+  /** Unsigned, in `currency`; missing for a transfer of securities. */
+  amount?: number | null;
+  currency: string;
+  outflow: boolean;
 }
 
 /** @deprecated Use PerformanceResult. */
@@ -1258,12 +1433,6 @@ export interface PerformancePeriod {
   endDate?: string | null;
 }
 
-export type ReturnMethod =
-  | 'timeWeighted'
-  | 'valueReturn'
-  | 'symbolPriceBased'
-  | 'notApplicable';
-
 export type PerformanceSummaryBasis =
   | 'marketValue'
   | 'bookBasis'
@@ -1273,25 +1442,33 @@ export type PerformanceSummaryStatus = 'complete' | 'unavailable';
 
 export interface PerformanceSummary {
   amount?: number | null;
-  percent?: number | null;
-  method: ReturnMethod;
   basis: PerformanceSummaryBasis;
   quality: PerformanceDataQuality['status'];
   amountStatus: PerformanceSummaryStatus;
-  percentStatus: PerformanceSummaryStatus;
   basisStatus: BasisStatus;
   reasons: string[];
 }
 
+/** One way of measuring return; `period` is missing when the scope cannot support it. */
+export interface PerformanceReturnView {
+  period?: number | null;
+  /** Yearly rate: the same return over a year, from one year of history. ROI has none. */
+  annualized?: number | null;
+  /** Cumulative curve, filled by `calculateHistory` only. */
+  series?: ReturnData[];
+  /** Why `period` is missing. */
+  unavailableReason?: string | null;
+  /** Stable code of `unavailableReason` (e.g. `MIXED_TWR_NOT_APPLICABLE`). */
+  unavailableReasonCode?: string | null;
+}
+
 export interface PerformanceReturns {
-  twr?: number | null;
-  annualizedTwr?: number | null;
-  /** Selected-period money-weighted return derived from annualized XIRR. */
-  irr?: number | null;
-  /** Annualized XIRR using dated cash flows. */
-  annualizedIrr?: number | null;
-  valueReturn?: number | null;
-  annualizedValueReturn?: number | null;
+  /** Time-weighted: deposits and withdrawals do not move it. */
+  twr: PerformanceReturnView;
+  /** Money-weighted: the internal rate of return on the dated deposits and withdrawals. */
+  moneyWeighted: PerformanceReturnView;
+  /** ROI, gain over the capital put in: holdings accounts over their full history, and mixed scopes. */
+  returnOnCost: PerformanceReturnView;
 }
 
 export interface PerformanceAttribution {
@@ -1306,6 +1483,19 @@ export interface PerformanceAttribution {
   residual: number;
 }
 
+/** Why a risk ratio is missing. */
+export type RiskRatioNote =
+  | 'UNDER_A_YEAR'
+  | 'INCOMPLETE_HISTORY'
+  | 'NO_DRAWDOWN'
+  | 'NO_VOLATILITY'
+  | 'NO_LOSSES'
+  | 'TOTAL_LOSS'
+  /** The risk-free rate is set for the base currency, and the line is in another. */
+  | 'OTHER_CURRENCY'
+  /** Sortino with a nonzero risk-free rate: no return fell below its share of it. */
+  | 'NONE_BELOW_RISK_FREE';
+
 export interface PerformanceRisk {
   volatility?: number | null;
   maxDrawdown?: number | null;
@@ -1313,6 +1503,20 @@ export interface PerformanceRisk {
   troughDate?: string | null;
   recoveryDate?: string | null;
   drawdownDurationDays?: number | null;
+  /** Yearly time-weighted return over the max drawdown; from one year of history. */
+  calmarRatio?: number | null;
+  /** Yearly time-weighted return less the risk-free rate, over volatility. */
+  sharpeRatio?: number | null;
+  /** Yearly time-weighted return less the risk-free rate, over the downside deviation below each period's share of it. */
+  sortinoRatio?: number | null;
+  /** Yearly risk-free rate set for the base currency when the risk figures were read (0.065 for 6.5%); missing without one. Sharpe and Sortino use it for a line in the base currency. */
+  riskFreeRate?: number | null;
+  /** Why each ratio is missing, when the risk figures were computed. */
+  calmarUnavailableReason?: RiskRatioNote | null;
+  sharpeUnavailableReason?: RiskRatioNote | null;
+  sortinoUnavailableReason?: RiskRatioNote | null;
+  /** Number of returns the risk figures are computed from. */
+  periodCount?: number | null;
 }
 
 export interface PerformanceDataQuality {
@@ -1585,13 +1789,23 @@ export interface BudgetGroupRow {
   remaining: number;
   overspent: boolean;
   rolloverEnabled: boolean;
+  /** Savings categories listed in the group: a goal, outside the figures above. */
+  savingsTargetTotal: number;
+  savingsActual: number;
   categories: BudgetCategoryRow[];
 }
 
+/**
+ * `spending*` is consumption (expense categories and group buffers), a limit.
+ * `savings*` is the savings goal and the money moved to savings. The plan's total
+ * allocation, to compare with income, is `spendingPlanned + savingsPlanned`.
+ */
 export interface BudgetTotals {
   spendingPlanned: number;
   spendingActual: number;
   spendingRemaining: number;
+  savingsPlanned: number;
+  savingsActual: number;
   incomePlanned: number;
   incomeActual: number;
   groupBuffer: number;
@@ -1704,4 +1918,74 @@ export interface SpendingContext {
   enabled: boolean;
   accountIds: string[];
   excludedCategoryIds: string[];
+}
+
+// Allocation targets shared by the public host API. Read-only; targets are
+// created and edited only in the Wealthfolio UI. Weights and drift are in
+// basis points (10000 = 100%).
+export type AllocationTargetScopeType = 'all' | 'portfolio' | 'account';
+export type AllocationBandType = 'absolute' | 'hybrid';
+export type AllocationDriftStatus =
+  | 'in_band'
+  | 'underweight'
+  | 'overweight'
+  | 'not_targeted';
+
+export interface AllocationTargetWeight {
+  /** Category id within the target's taxonomy. */
+  categoryId: string;
+  /** The category's stable key, e.g. `REAL_ESTATE`; ids differ between installs. */
+  categoryKey: string;
+  categoryName: string;
+  targetBps: number;
+}
+
+export interface AllocationTarget {
+  id: string;
+  name: string;
+  scopeType: AllocationTargetScopeType;
+  /** Account id or portfolio id; null when `scopeType` is `'all'`. */
+  scopeId: string | null;
+  /** Taxonomy the weights' categories belong to, e.g. `asset_classes`. */
+  taxonomyId: string;
+  /** Absolute range in bps; for `'hybrid'` bands, the floor of the range. */
+  driftBandBps: number;
+  bandType: AllocationBandType;
+  /** Relative part of a hybrid range, in bps of the category's target. */
+  relativeFactorBps: number;
+  allowSells: boolean;
+  wholeSharesOnly: boolean;
+  /** Decimal string in the base currency. */
+  minTradeAmount: string;
+  maxTurnoverBps: number | null;
+  weights: AllocationTargetWeight[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AllocationDriftRow {
+  categoryId: string;
+  categoryName: string;
+  currentBps: number;
+  targetBps: number;
+  driftBps: number;
+  currentValue: number;
+  targetValue: number;
+  valueDelta: number;
+  /** Range applied to this category after resolving a hybrid band. */
+  effectiveBandBps: number;
+  status: AllocationDriftStatus;
+  isCash: boolean;
+}
+
+export interface AllocationDrift {
+  targetId: string;
+  scopeType: AllocationTargetScopeType;
+  scopeId: string | null;
+  baseCurrency: string;
+  totalValue: number;
+  maxDriftBps: number;
+  outOfBandCount: number;
+  deployableCash: number;
+  rows: AllocationDriftRow[];
 }

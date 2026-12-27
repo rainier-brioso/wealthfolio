@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { DashboardCard } from "@/components/dashboard-card";
+import { DashboardSectionLink } from "@/components/dashboard-section";
 import { cn } from "@/lib/utils";
 import {
   Icons,
@@ -29,6 +30,7 @@ interface BudgetToday {
 }
 
 const MIN_HISTORICAL_PACE_MONTHS = 2;
+const SPENDING_TAXONOMY = "spending_categories";
 
 function parseMonthKey(value: string | null | undefined): { year: number; month: number } | null {
   if (!value || !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return null;
@@ -153,7 +155,9 @@ export function BudgetLineChartCard({
       const topId = topCategoryId(row.categoryId, categoriesMeta);
       spentByTop.set(topId, (spentByTop.get(topId) ?? 0) + row.amount);
     }
+    // Rings measure spending against its budget; savings goals are not limits.
     return allocations
+      .filter((al) => al.taxonomyId === SPENDING_TAXONOMY)
       .map((al) => {
         const t = al.target || 0;
         if (t <= 0) return null;
@@ -452,7 +456,11 @@ export function BudgetLineChartCard({
           </div>
         )}
       </div>
-      <div className="text-muted-foreground/70 text-2xs mt-1 flex justify-between tabular-nums">
+      {/* The plot runs left to right in every language, so its day axis does too. */}
+      <div
+        dir="ltr"
+        className="text-muted-foreground/70 text-2xs mt-1 flex justify-between tabular-nums"
+      >
         <span>{t("spending:budgetChart.dayN", { day: 1 })}</span>
         <span>{t("spending:budgetChart.dayN", { day: daysInMonth })}</span>
       </div>
@@ -531,7 +539,7 @@ export function BudgetLineChartCard({
         ) : (
           <div
             data-no-swipe-drag
-            className="-mx-1 flex min-w-0 touch-pan-x gap-3 !overflow-x-auto overscroll-x-contain px-1 pb-1 [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            className="scrollbar-hide -mx-1 flex min-w-0 touch-pan-x gap-3 !overflow-x-auto overscroll-x-contain px-1 pb-1 [-webkit-overflow-scrolling:touch]"
             style={{
               maskImage: "linear-gradient(to right, black calc(100% - 32px), transparent 100%)",
               WebkitMaskImage:
@@ -684,16 +692,13 @@ function BudgetCardHeaderActions({
 const BudgetManageLink = ({ monthKey }: { monthKey: string }) => {
   const { t } = useTranslation();
   return (
-    <Link
-      to={`/spending/budget?month=${monthKey}`}
-      className="text-muted-foreground hover:text-foreground text-xs underline-offset-4 hover:underline"
-    >
+    <DashboardSectionLink to={`/spending/budget?month=${monthKey}`}>
       {t("spending:budgetChart.manage")}
-    </Link>
+    </DashboardSectionLink>
   );
 };
 
-function BudgetRing({
+export function BudgetRing({
   ring,
   currency,
   activityRange,
@@ -734,7 +739,7 @@ function BudgetRing({
       to={`/activities?tab=spending&category=${encodeURIComponent(ring.categoryId)}&from=${
         activityRange.from
       }&to=${activityRange.to}`}
-      className="hover:bg-muted/40 flex w-16 shrink-0 flex-col items-center gap-1 rounded-md px-1 py-1 transition-colors"
+      className="hover:bg-muted/40 flex w-20 min-w-0 shrink-0 flex-col items-center gap-1 rounded-md px-1 py-1 transition-colors"
       title={`${ring.name}: ${
         isBalanceHidden
           ? "•••• / ••••"
@@ -770,7 +775,10 @@ function BudgetRing({
           <CategoryIcon icon={ring.icon} fallback={ring.name} className="h-5 w-5" />
         </div>
       </div>
-      <div className="text-foreground text-xs font-semibold tabular-nums">
+      <div
+        className="text-foreground max-w-full truncate text-xs font-semibold whitespace-nowrap tabular-nums"
+        title={isBalanceHidden ? undefined : formatting.formatAmount(displayAmount, currency)}
+      >
         {isBalanceHidden ? "••••" : formatting.formatCompactAmount(displayAmount, currency)}
       </div>
       <div

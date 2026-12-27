@@ -1,8 +1,12 @@
+import SpendingActivityPage from "@/features/spending/pages/spending-activity-page";
+import { getSpendingBackgroundLocation } from "@/features/spending/lib/activity-entry";
 import { AppScreenRoutes } from "@/app-screen-routes";
 import AppLauncher from "@/components/app-launcher";
 import { MobileLoadingIndicator } from "@/components/mobile-loading-indicator";
 import { UpdateDialog } from "@/components/update-dialog";
 import { PortfolioSyncProvider } from "@/context/portfolio-sync-context";
+import { MobileSyncAttentionBanner } from "@/features/devices-sync/components";
+import { useLocalDeviceSyncStatus } from "@/features/devices-sync/hooks";
 import { useActiveAppSyncTrigger } from "@/features/devices-sync/hooks/use-active-app-sync-trigger";
 import { usePostLoginConnectSync } from "@/features/wealthfolio-connect/hooks";
 import { useIsMobileViewport, usePlatform } from "@/hooks/use-platform";
@@ -64,7 +68,10 @@ const AppLayoutContent = () => {
   const launchBarHeight =
     !shouldUseMobileNavigation && isLaunchBar && !isFocusMode ? "3.5rem" : undefined;
   const isAppShellReady = !!settings?.onboardingCompleted;
-  const pageScrollKey = getPageScrollKey(location.pathname);
+  const spendingBackgroundLocation = shouldUseMobileNavigation
+    ? undefined
+    : getSpendingBackgroundLocation(location);
+  const pageScrollKey = getPageScrollKey(spendingBackgroundLocation?.pathname ?? location.pathname);
   // Each tab-bar and menu destination is a tab with its own stack of screens;
   // add-on pages are destinations too, but replace one another as before.
   const tabsKey = [
@@ -83,7 +90,12 @@ const AppLayoutContent = () => {
   }, [tabsKey, addonsKey]);
 
   const areGlobalEventsReady = useGlobalEventListener();
-  useActiveAppSyncTrigger({ enabled: isTauri, requireWindowFocusForInterval: !isMobile });
+  const { paused: isDeviceSyncPaused } = useLocalDeviceSyncStatus();
+  useActiveAppSyncTrigger({
+    enabled: isTauri,
+    paused: isDeviceSyncPaused,
+    requireWindowFocusForInterval: !isMobile,
+  });
   usePostLoginConnectSync({ enabled: areGlobalEventsReady && isAppShellReady });
 
   if (!settings?.onboardingCompleted && location.pathname !== "/onboarding") {
@@ -94,7 +106,12 @@ const AppLayoutContent = () => {
     // Catches errors outside a page. Going home reloads at the root, away from a route that keeps failing.
     <ErrorBoundary onGoHome={() => window.location.assign("/")}>
       <ApplicationShell
-        className="app-shell h-screen overflow-x-hidden"
+        className={cn(
+          "app-shell h-screen overflow-x-hidden",
+          // Keep h-dvh only in browsers (Android Chrome/Edge toolbars); in Tauri
+          // iOS 18 WKWebView it reintroduces the bottom viewport gap from #1170.
+          !isTauri && "supports-[height:100dvh]:h-dvh",
+        )}
         data-mobile-navigation={shouldUseMobileNavigation ? "true" : undefined}
         data-nav-style={shouldUseMobileNavigation && isAndroid ? "material" : undefined}
         style={{
@@ -123,6 +140,7 @@ const AppLayoutContent = () => {
                   className="draggable pointer-events-auto absolute inset-x-0 top-0 z-50 h-6 cursor-grab opacity-0"
                 ></div>
               )}
+              {shouldUseMobileNavigation && <MobileSyncAttentionBanner />}
               {shouldUseMobileNavigation ? (
                 <MobileNavigationContainer />
               ) : (
@@ -131,7 +149,8 @@ const AppLayoutContent = () => {
                   withMobileNavOffset={shouldUseBottomNavigation}
                 >
                   <PageErrorBoundary>
-                    <AppScreenRoutes />
+                    <AppScreenRoutes location={spendingBackgroundLocation} />
+                    {spendingBackgroundLocation && <SpendingActivityPage />}
                   </PageErrorBoundary>
                 </PageScrollContainer>
               )}

@@ -13,7 +13,7 @@ ADDON_SANDBOX_PREFIXES = (
 ADDON_SANDBOX_FILES = {
     "apps/frontend/addon-sandbox.html", "apps/frontend/index.html",
     "apps/frontend/src/globals.css", "apps/frontend/src/lib/id.ts",
-    "apps/frontend/src/lib/utils.ts", "apps/frontend/src/lib/asset-logo-registry.ts",
+    "apps/frontend/src/lib/utils.ts", "apps/frontend/src/lib/entity-image-registry.ts",
     "apps/frontend/src/lib/types.ts", "apps/frontend/package.json",
     "apps/frontend/vite.config.ts", "apps/frontend/vite.addon-sandbox.config.ts",
     "apps/frontend/tsconfig.json", "apps/frontend/tsconfig.node.json",
@@ -27,7 +27,7 @@ def classify(paths):
     required = dict(frontend=False, rust=False, formatting=False, android=False,
                     ios=False, addon_sandbox=False)
     for path in paths:
-        if path.startswith((".github/workflows/", ".github/scripts/")) or path == "config/connect.defaults.json":
+        if path.startswith((".github/workflows/", ".github/scripts/")) or path in ("config/connect.defaults.json", "config/timeouts.json"):
             required.update({name: True for name in required})
         elif path.startswith("docs/") or path.lower().endswith((".md", ".mdx")):
             required["formatting"] = True
@@ -41,7 +41,7 @@ def classify(paths):
         ):
             required.update(rust=True, ios=True)
         elif path.startswith(("apps/tauri/", "apps/server/", "crates/", ".cargo/")) or path in (
-            "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml",
+            "Cargo.toml", "Cargo.lock", ".config/hakari.toml", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml",
         ):
             required["rust"] = True
             # Server-only code is not linked into either mobile app.

@@ -25,6 +25,7 @@ import {
   createValidatedSubmit,
   DatePicker,
   FormSection,
+  DescriptionInput,
   NotesInput,
   QuantityInput,
   SymbolSearch,
@@ -89,6 +90,7 @@ export const createAdjustmentFormSchema = (t?: TFunction) =>
         .optional()
         .nullable(),
       comment: z.string().optional().nullable(),
+      description: z.string().optional(),
       currency: z
         .string({ error: msg(t, "activity:form.err_currency_required", "Currency is required.") })
         .min(1, {
@@ -155,8 +157,8 @@ export const createAdjustmentFormSchema = (t?: TFunction) =>
             path: ["assetId"],
             message: msg(
               t,
-              "activity:form.err_option_type_required",
-              "An option asset is required.",
+              "activity:form.err_option_contract_required",
+              "Choose the option contract that expired, not its underlying stock.",
             ),
           });
         }
@@ -370,6 +372,7 @@ export function AdjustmentForm({
           baseCurrency={baseCurrency}
           showSubtype={!isCashMode}
         >
+          <DescriptionInput />
           <NotesInput
             name="comment"
             label={t("activity:form.label_notes")}
