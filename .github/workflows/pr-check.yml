@@ -266,7 +266,10 @@ jobs:
 
   rust-tests-storage-server:
     name: Rust Tests (Storage & Server)
-    timeout-minutes: 15
+    # A cold run (test compile + nextest + release check) takes ~20 min and
+    # the shared pr-rust-check cache is not guaranteed to restore on PR runs,
+    # so keep the same budget as the workspace job.
+    timeout-minutes: 25
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
